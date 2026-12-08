@@ -84,13 +84,13 @@
 <main>
   <header>
     <h1>公众号剪藏</h1>
-    <p>在浏览器打开一篇微信公众号或知乎专栏文章，油猴脚本会把链接交给这台电脑。服务抓取正文和媒体，写成 Markdown，放进本地目录。</p>
+    <p>在浏览器打开一篇微信公众号文章、公众号话题或知乎专栏，油猴脚本会把链接交给这台电脑。服务抓取正文和媒体，写成 Markdown，放进本地目录。</p>
   </header>
   <div class="grid">
     <section class="card">
       <form id="clip-form">
         <label for="url">文章链接</label>
-        <input id="url" name="url" type="url" required placeholder="公众号或知乎专栏链接" autocomplete="off">
+        <input id="url" name="url" type="url" required placeholder="公众号、话题或知乎专栏链接" autocomplete="off">
         <div class="row">
           <button id="submit" type="submit">剪藏这篇</button>
           <label class="check"><input id="force" type="checkbox"> 已保存过也重新抓取</label>
@@ -103,7 +103,7 @@
       <ol class="steps">
         <li>安装 Tampermonkey 或 Violentmonkey。</li>
         <li>打开 <a href="/wx-clipper.user.js">油猴脚本</a>，按提示安装。</li>
-        <li>之后打开公众号或知乎专栏文章，右下角会出现剪藏状态。</li>
+        <li>之后打开公众号文章、话题页或知乎专栏，右下角会出现剪藏状态。</li>
       </ol>
       <label class="check" style="margin-top: 12px"><input id="close-wechat-tab" type="checkbox"> 剪藏成功后关闭微信内置浏览器页面</label>
     </section>

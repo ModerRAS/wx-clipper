@@ -13,7 +13,7 @@ pub fn parse_article_url(raw: &str) -> Result<Url, ClipError> {
     if url.scheme() != "https" {
         return Err(ClipError::BadUrl);
     }
-    if is_wechat_article(&url) || is_zhihu_column(&url) {
+    if is_wechat_article(&url) || is_wechat_topic(&url) || is_zhihu_column(&url) {
         Ok(url)
     } else {
         Err(ClipError::BadUrl)
@@ -28,6 +28,35 @@ pub fn is_zhihu_column_url(raw: &str) -> bool {
     parse_article_url(raw)
         .ok()
         .is_some_and(|url| is_zhihu_column(&url))
+}
+
+pub fn is_wechat_topic(url: &Url) -> bool {
+    wechat_topic_name(url).is_some()
+}
+
+pub fn is_wechat_topic_url(raw: &str) -> bool {
+    parse_article_url(raw)
+        .ok()
+        .is_some_and(|url| is_wechat_topic(&url))
+}
+
+fn wechat_topic_name(url: &Url) -> Option<String> {
+    if url.host_str() != Some("mp.weixin.qq.com") {
+        return None;
+    }
+    let path = url.path().trim_end_matches('/');
+    if path != "/mp/appmsgtopic" {
+        return None;
+    }
+    let topic = url
+        .query_pairs()
+        .find(|(name, _)| name == "topic")
+        .map(|(_, value)| value.trim().to_string())?;
+    if topic.is_empty() {
+        None
+    } else {
+        Some(topic)
+    }
 }
 
 pub fn is_zhihu_host(host: &str) -> bool {
@@ -57,6 +86,12 @@ fn zhihu_column_id(url: &Url) -> Option<String> {
 }
 
 pub fn canonical_article_url(url: &Url) -> String {
+    if let Some(topic) = wechat_topic_name(url) {
+        let mut out =
+            Url::parse("https://mp.weixin.qq.com/mp/appmsgtopic").expect("canonical base");
+        out.query_pairs_mut().append_pair("topic", &topic);
+        return out.to_string();
+    }
     if let Some(id) = zhihu_column_id(url) {
         if url.host_str() == Some("zhuanlan.zhihu.com") {
             return format!("https://zhuanlan.zhihu.com/p/{id}");
@@ -81,6 +116,9 @@ pub fn canonical_article_url(url: &Url) -> String {
 }
 
 pub fn article_key(url: &Url) -> String {
+    if let Some(topic) = wechat_topic_name(url) {
+        return format!("{:08x}", fnv1a(topic.as_bytes()));
+    }
     if let Some(id) = zhihu_column_id(url) {
         if url.host_str() == Some("zhuanlan.zhihu.com") {
             return sanitize_id(&id);
@@ -132,6 +170,15 @@ pub fn slugify(title: &str, max_chars: usize) -> String {
     } else {
         out
     }
+}
+
+fn fnv1a(bytes: &[u8]) -> u32 {
+    let mut hash = 2_166_136_261u32;
+    for byte in bytes {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(16_777_619);
+    }
+    hash
 }
 
 fn sanitize_id(raw: &str) -> String {
@@ -232,6 +279,41 @@ mod tests {
     fn rejects_other_hosts() {
         assert!(parse_article_url("https://example.com/s/abc").is_err());
         assert!(parse_article_url("https://mp.weixin.qq.com/cgi-bin/home").is_err());
+        assert!(parse_article_url("https://mp.weixin.qq.com/mp/appmsgtopic").is_err());
+        assert!(parse_article_url("https://mp.weixin.qq.com/mp/appmsgtopic?topic=").is_err());
+    }
+
+    #[test]
+    fn accepts_wechat_topic_and_strips_tracking() {
+        let url = parse_article_url(
+            "http://mp.weixin.qq.com/mp/appmsgtopic?from=2&topic=%E4%BA%8C%E6%AC%A1%E5%85%83%E8%A7%92%E8%89%B2%E8%AE%BE%E8%AE%A1&scene=1",
+        )
+        .unwrap();
+        assert!(is_wechat_topic(&url));
+        assert_eq!(
+            canonical_article_url(&url),
+            "https://mp.weixin.qq.com/mp/appmsgtopic?topic=%E4%BA%8C%E6%AC%A1%E5%85%83%E8%A7%92%E8%89%B2%E8%AE%BE%E8%AE%A1"
+        );
+        let again = parse_article_url(&canonical_article_url(&url)).unwrap();
+        assert_eq!(article_key(&url), article_key(&again));
+        assert_eq!(article_key(&url).len(), 8);
+    }
+
+    #[test]
+    fn accepts_the_link_wechat_shares_for_a_topic() {
+        let url = parse_article_url(
+            "https://mp.weixin.qq.com/mp/appmsgtopic?from=2&topic=%E4%BA%8C%E6%AC%A1%E5%85%83%E8%A7%92%E8%89%B2%E8%AE%BE%E8%AE%A1&from_biz=3776106410&from_msgid=2247483699&from_itemidx=1&first_page_key=1796706112276&first_page_items=HGGoW3nZehA8wHe0CkHhjY-lmnsleW3Q2DYjSQNZHrhFjNHN4WcPIqak9uvRjT1F2v7NJqH1cyhk18PoVLDjUPb0IumkuhpRi6ELLoNhHeY&nettype=WIFI&version=1800504b&ascene=0&lang=zh_CN&devicetype=iOS26.5%20iPhone14,3&countrycode=CN&scene=1",
+        )
+        .unwrap();
+        assert!(is_wechat_topic(&url));
+        assert_eq!(
+            canonical_article_url(&url),
+            "https://mp.weixin.qq.com/mp/appmsgtopic?topic=%E4%BA%8C%E6%AC%A1%E5%85%83%E8%A7%92%E8%89%B2%E8%AE%BE%E8%AE%A1"
+        );
+        let again = parse_article_url(&canonical_article_url(&url)).unwrap();
+        assert_eq!(article_key(&url), article_key(&again));
+        assert_eq!(article_key(&url).len(), 8);
+        assert!(!canonical_article_url(&url).contains("first_page_items"));
     }
 
     #[test]

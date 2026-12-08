@@ -1,10 +1,11 @@
 // ==UserScript==
 // @name         文章剪藏
 // @namespace    wx-clipper
-// @version      0.3.0
-// @description  打开公众号或知乎专栏文章时，把链接发给本地剪藏服务，保存为带本地媒体的 Markdown
+// @version      0.3.1
+// @description  打开公众号文章、公众号话题或知乎专栏时，把链接发给本地剪藏服务，保存为带本地媒体的 Markdown
 // @match        https://mp.weixin.qq.com/s/*
 // @match        https://mp.weixin.qq.com/s?*
+// @match        https://mp.weixin.qq.com/mp/appmsgtopic*
 // @match        https://zhuanlan.zhihu.com/p/*
 // @run-at       document-idle
 // @grant        GM_xmlhttpRequest
@@ -29,8 +30,9 @@
 
   const page = new URL(location.href);
   const isWechat = page.hostname === "mp.weixin.qq.com" && (page.pathname === "/s" || page.pathname.startsWith("/s/"));
+  const isTopic = page.hostname === "mp.weixin.qq.com" && page.pathname === "/mp/appmsgtopic";
   const isZhihu = page.hostname === "zhuanlan.zhihu.com" && /^\/p\/[^/]+\/?$/.test(page.pathname);
-  if (!isWechat && !isZhihu) return;
+  if (!isWechat && !isTopic && !isZhihu) return;
 
   const CLOSE_WECHAT_KEY = "closeWechatOnSuccess";
 
@@ -79,7 +81,7 @@
   `;
   const statusEl = shadow.getElementById("status");
   const titleEl = shadow.getElementById("title");
-  titleEl.textContent = isZhihu ? "专栏剪藏" : "公众号剪藏";
+  titleEl.textContent = isTopic ? "话题剪藏" : isZhihu ? "专栏剪藏" : "公众号剪藏";
   const retry = shadow.getElementById("retry");
   const preview = shadow.getElementById("preview");
 
@@ -100,6 +102,10 @@
         let data = {};
         try { data = JSON.parse(response.responseText || "{}"); } catch (error) { data = {}; }
         if (data.need_html && !payload.html) {
+          if (isTopic && !document.documentElement.innerHTML.includes("topic_msgs")) {
+            setStatus("服务器被微信拦住了，而当前页也没有话题内容。");
+            return;
+          }
           if (isWechat && !document.querySelector("#js_content")) {
             setStatus("服务器被微信拦住了，而当前页也没有正文。");
             return;
@@ -118,7 +124,7 @@
             preview.href = ORIGIN + data.preview_url;
             preview.hidden = false;
           }
-          if (isWechat && closeWechatOnSuccess()) window.close();
+          if ((isWechat || isTopic) && closeWechatOnSuccess()) window.close();
           return;
         }
         setStatus(data.message || `剪藏失败（HTTP ${response.status}）`);

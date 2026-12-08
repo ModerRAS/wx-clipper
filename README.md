@@ -1,6 +1,6 @@
 # 公众号剪藏
 
-在浏览器打开一篇微信公众号或知乎专栏文章时，把链接交给本机的 Rust 服务。服务抓取正文，把图片、音频和视频下载到本地，保存成 Markdown。
+在浏览器打开一篇微信公众号文章、公众号话题或知乎专栏时，把链接交给本机的 Rust 服务。服务抓取正文，把图片、音频和视频下载到本地，保存成 Markdown。
 
 适合自己读过、想留档的文章。它不会按公众号批量拉历史，也不会登录微信。
 
@@ -14,10 +14,12 @@
 | 公众号 | `#js_name` |
 | 作者 | `#js_author_name` |
 | 发布时间 | 脚本里的 `create_time`（Unix 秒），页面上的时间节点要等 JavaScript 才填上 |
-| 正文 | 公众号是 `#js_content`。知乎专栏是 `.Post-RichText` |
+| 正文 | 公众号是 `#js_content`。知乎专栏是 `.Post-RichText`。话题页是 `window.cgiData` 里的 `topic_msgs` |
 | 图片、音频、视频 | 正文里的 `img`、`audio`、`video`、`source` 和背景图，下载到 `images/`、`audio/`、`video/` |
 
 直接请求有时会遇到「环境异常」。这时油猴脚本会把浏览器里已经打开的页面 HTML 再发一次，服务改用这份正文，不再自己去抓。
+
+话题页地址是 `https://mp.weixin.qq.com/mp/appmsgtopic?topic=...`。页面第一次返回的 HTML 里带有话题名和第一屏帖子。剪藏保存这些帖子的标题、账号、文字、图片和原文链接。继续下滑才加载的帖子不在这次结果里。
 
 ```text
 浏览器打开文章
@@ -76,13 +78,13 @@ wx-clipper uninstall
 
 1. 浏览器安装 [Tampermonkey](https://www.tampermonkey.net/) 或 Violentmonkey。
 2. 打开 [wx-clipper.user.js](https://raw.githubusercontent.com/ModerRAS/wx-clipper/main/userscript/wx-clipper.user.js) 按提示安装。脚本之后从这条地址检查更新。源文件在 `userscript/wx-clipper.user.js`。服务已经启动时，也可以打开 [http://127.0.0.1:17331/wx-clipper.user.js](http://127.0.0.1:17331/wx-clipper.user.js)。
-3. 打开公众号文章或 `https://zhuanlan.zhihu.com/p/...` 专栏。右下角出现剪藏状态，成功后可以打开本地预览。
+3. 打开公众号文章、`https://mp.weixin.qq.com/mp/appmsgtopic?topic=...` 话题页，或 `https://zhuanlan.zhihu.com/p/...` 专栏。右下角出现剪藏状态，成功后可以打开本地预览。
 
-脚本匹配公众号文章页和知乎专栏文章页，并用 `GM_xmlhttpRequest` 访问本机，避免页面自身的跨域限制。服务接受这两种文章链接。正文里的图片、音频和视频会下载到本地，普通网页链接仍保留为链接。
+脚本匹配公众号文章页、公众号话题页和知乎专栏文章页，并用 `GM_xmlhttpRequest` 访问本机，避免页面自身的跨域限制。服务接受这三种链接。正文里的图片、音频和视频会下载到本地，普通网页链接仍保留为链接。
 
 如果服务端抓取被验证页拦住，脚本会自动把当前文档发回去再试一次。
 
-油猴菜单里可以打开「公众号剪藏成功后关闭网页」。打开后，只有公众号文章保存成功才会立刻关闭当前页，知乎专栏不会关。
+油猴菜单里可以打开「公众号剪藏成功后关闭网页」。打开后，公众号文章和话题页保存成功会立刻关闭当前页，知乎专栏不会关。
 
 ## 输出
 

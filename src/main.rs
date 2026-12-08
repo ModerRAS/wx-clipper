@@ -6,6 +6,7 @@ mod fetch;
 mod pipeline;
 mod server;
 mod store;
+mod topic;
 mod urlutil;
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -256,7 +257,7 @@ fn print_help() {
   wx-clipper <文章链接>
 
 打开 http://127.0.0.1:17331 查看已保存的文章，并安装油猴脚本。
-浏览器打开公众号或知乎专栏文章时，脚本会把链接发给本机服务。
+浏览器打开公众号文章、公众号话题或知乎专栏时，脚本会把链接发给本机服务。
 在 Windows 上，服务运行时会在后台按标签剪藏电脑微信里打开的公众号文章。
 在 Windows 上，install 会弹出系统授权框，把服务设为开机自启。
 

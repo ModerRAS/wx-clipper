@@ -6,7 +6,7 @@ use crate::article::{looks_blocked, parse_article, ParseError};
 use crate::error::ClipError;
 use crate::fetch::{self, FetchFail};
 use crate::store::{self, ClipRecord};
-use crate::urlutil::{canonical_article_url, is_zhihu_column, parse_article_url};
+use crate::urlutil::{canonical_article_url, is_wechat_topic, is_zhihu_column, parse_article_url};
 
 pub struct ClipOutput {
     pub status: &'static str,
@@ -125,6 +125,8 @@ fn output_from_record(
 fn has_article(url: &url::Url, html: &str) -> bool {
     if is_zhihu_column(url) {
         crate::article::zhihu_has_body(html)
+    } else if is_wechat_topic(url) {
+        crate::topic::topic_has_body(html)
     } else {
         crate::article::wechat_has_body(html)
     }

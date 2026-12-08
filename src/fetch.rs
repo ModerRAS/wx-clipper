@@ -6,7 +6,9 @@ use reqwest::{redirect, Client};
 use url::Url;
 
 use crate::article::{looks_blocked, zhihu_has_body};
-use crate::urlutil::{host_allowed, is_zhihu_column, is_zhihu_host, media_redirect_allowed};
+use crate::urlutil::{
+    host_allowed, is_wechat_topic_url, is_zhihu_column, is_zhihu_host, media_redirect_allowed,
+};
 
 pub const CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36";
 const WECHAT_UA: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.50(0x18003232) NetType/WIFI Language/zh_CN";
@@ -74,16 +76,19 @@ pub async fn fetch_article(client: &Client, url: &str) -> Result<String, FetchFa
     if is_zhihu_column_url(url) {
         return fetch_zhihu(url).await;
     }
+    let topic = is_wechat_topic_url(url);
     let first = get_html(client, url, CHROME_UA).await?;
-    if has_article(&first) {
+    if page_ready(topic, &first) {
         return Ok(first);
     }
     let second = get_html(client, url, WECHAT_UA).await?;
-    if has_article(&second) {
+    if page_ready(topic, &second) {
         return Ok(second);
     }
     if looks_blocked(&first) || looks_blocked(&second) {
         Err(FetchFail::Blocked)
+    } else if topic {
+        Err(FetchFail::Message("页面里没有话题内容".into()))
     } else {
         Err(FetchFail::Message("页面里没有文章正文".into()))
     }
@@ -117,6 +122,14 @@ async fn get_html(client: &Client, url: &str, user_agent: &str) -> Result<String
 
 fn has_article(html: &str) -> bool {
     crate::article::wechat_has_body(html)
+}
+
+fn page_ready(topic: bool, html: &str) -> bool {
+    if topic {
+        crate::topic::topic_has_body(html)
+    } else {
+        has_article(html)
+    }
 }
 
 fn is_zhihu_column_url(url: &str) -> bool {
