@@ -26,10 +26,10 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
-    ChildWindowFromPoint, EnumWindows, GetClassNameW, GetWindow, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, GW_OWNER,
-    WA_ACTIVE, WM_ACTIVATE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    EnumWindows, GetClassNameW, GetWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, PostMessageW, GW_OWNER, WA_ACTIVE, WM_ACTIVATE, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN,
+    WM_RBUTTONUP,
 };
 
 use crate::pipeline;
@@ -87,6 +87,7 @@ fn scan(
     last_mouse: &mut Option<Instant>,
 ) {
     let windows = wechat_windows();
+    let window_count = windows.len();
     let mut iconic = HashSet::new();
     let mut alive = HashSet::new();
     let mut seen = Vec::new();
@@ -99,6 +100,12 @@ fn scan(
         }
         collect_tabs(walker, automation, hwnd, &mut seen);
     }
+    tracing::info!(
+        "查看微信窗口：{} 个，最小化 {} 个，标签 {} 个",
+        window_count,
+        iconic.len(),
+        seen.len()
+    );
     let seen_keys: HashSet<TabKey> = seen.iter().map(|tab| tab.key.clone()).collect();
     tabs.retain(|key, _| {
         alive.contains(&key.hwnd) && (iconic.contains(&key.hwnd) || seen_keys.contains(key))
@@ -113,10 +120,7 @@ fn scan(
         if memo.saved && memo.close_pending {
             closes.push(tab.clone());
         } else if let Some(url) = memo.url.clone() {
-            if !memo.saved
-                && !memo.skipped
-                && click_is_due(memo.last_save, now, CLICK_GAP)
-            {
+            if !memo.saved && !memo.skipped && click_is_due(memo.last_save, now, CLICK_GAP) {
                 saves.push((tab.key.clone(), url));
             }
         } else if !memo.skipped
@@ -168,8 +172,11 @@ fn scan(
                     }
                 }
             }
-            Copy::Other => memo.skipped = true,
-            Copy::Miss => {}
+            Copy::Other(url) => {
+                tracing::info!("这个微信标签复制到的不是公众号文章：{url}");
+                memo.skipped = true;
+            }
+            Copy::Miss => tracing::info!("没能从这个微信标签复制到链接，稍后再试"),
         }
     }
 }
@@ -315,7 +322,7 @@ fn runtime_id(element: &IUIAutomationElement) -> Option<Vec<i32>> {
 
 enum Copy {
     Article(String),
-    Other,
+    Other(String),
     Miss,
 }
 
@@ -329,18 +336,22 @@ fn copy_article_link(
     let clipboard = ClipboardGuard::capture();
     let mut opened = false;
     let result = (|| {
+        let before = clipboard_text();
         post_mouse(hwnd, x, y, MouseButton::Right);
         opened = true;
         let item = wait_for_copy_item(automation, walker, hwnd)?;
         let menu = native_hwnd(&item).unwrap_or(hwnd);
         let (ix, iy) = current_rect(&item).map(rect_center).unwrap_or((x, y));
         post_mouse(menu, ix, iy, MouseButton::Left);
-        thread::sleep(Duration::from_millis(80));
+        thread::sleep(Duration::from_millis(200));
         let url = clipboard_text()?;
+        if before.as_deref() == Some(url.as_str()) {
+            return None;
+        }
         if is_wechat_article_link(&url) {
             Some(Copy::Article(url))
         } else {
-            Some(Copy::Other)
+            Some(Copy::Other(url))
         }
     })();
     if opened {
@@ -369,18 +380,9 @@ enum MouseButton {
     Middle,
 }
 
-fn post_mouse(root: HWND, x: i32, y: i32, button: MouseButton) {
+fn post_mouse(target: HWND, x: i32, y: i32, button: MouseButton) {
     unsafe {
-        let screen = POINT { x, y };
-        let mut client = screen;
-        if !ScreenToClient(root, &mut client).as_bool() {
-            return;
-        }
-        let mut target = ChildWindowFromPoint(root, client);
-        if target.is_invalid() {
-            target = root;
-        }
-        let mut at = screen;
+        let mut at = POINT { x, y };
         if !ScreenToClient(target, &mut at).as_bool() {
             return;
         }

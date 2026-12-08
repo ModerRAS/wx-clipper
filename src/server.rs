@@ -270,9 +270,7 @@ mod tests {
     #[test]
     fn settings_remember_closing_the_wechat_tab() {
         assert!(close_wechat_tab_from_json(r#"{"close_wechat_tab":true}"#));
-        assert!(!close_wechat_tab_from_json(
-            r#"{"close_wechat_tab":false}"#
-        ));
+        assert!(!close_wechat_tab_from_json(r#"{"close_wechat_tab":false}"#));
     }
 }
 
