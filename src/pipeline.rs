@@ -60,10 +60,11 @@ pub async fn clip_article(
         }
     };
 
-    let article = parse_article(&html, &source_url).map_err(|err| match err {
-        ParseError::Blocked => ClipError::Blocked,
-        ParseError::NoContent => ClipError::Empty,
-    })?;
+    let article = if is_wechat_topic(&page_url) {
+        clip_topic(client, &page_url, &html).await?
+    } else {
+        parse_article(&html, &source_url).map_err(parse_error)?
+    };
     tracing::info!(
         url = %canonical,
         title = %article.title,
@@ -120,6 +121,48 @@ fn output_from_record(
         image_count: record.image_count,
         image_failed: record.image_failed,
     }
+}
+
+fn parse_error(err: ParseError) -> ClipError {
+    match err {
+        ParseError::Blocked => ClipError::Blocked,
+        ParseError::NoContent => ClipError::Empty,
+    }
+}
+
+/// 话题页首屏只有五篇，下滑加载要按游标一页页取。
+async fn clip_topic(
+    client: &Client,
+    page_url: &url::Url,
+    html: &str,
+) -> Result<crate::article::Article, ClipError> {
+    let mut doc = crate::topic::topic_from_html(html).map_err(parse_error)?;
+    let mut pages = 0usize;
+    while let Some(paging) = doc.paging().map(str::to_string) {
+        if pages >= crate::topic::MAX_TOPIC_PAGES {
+            doc.mark_truncated();
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        let body = match fetch::fetch_topic_more(client, page_url.as_str(), &paging).await {
+            Ok(body) => body,
+            Err(err) => {
+                tracing::info!("话题分页没取到：{err:?}");
+                doc.mark_truncated();
+                break;
+            }
+        };
+        match doc.add_json(&body) {
+            Some(0) => break,
+            Some(_) => pages += 1,
+            None => {
+                doc.mark_truncated();
+                break;
+            }
+        }
+    }
+    tracing::info!(pages, posts = doc.post_count(), "话题分页结束");
+    Ok(doc.render(page_url.as_str()))
 }
 
 fn has_article(url: &url::Url, html: &str) -> bool {

@@ -207,9 +207,6 @@ pub fn parse_article(html: &str, source_url: &str) -> Result<Article, ParseError
     if crate::urlutil::is_zhihu_column_url(source_url) {
         return parse_zhihu(html, source_url);
     }
-    if crate::urlutil::is_wechat_topic_url(source_url) {
-        return crate::topic::parse_topic(html, source_url);
-    }
     if looks_blocked(html) {
         return Err(ParseError::Blocked);
     }

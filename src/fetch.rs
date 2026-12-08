@@ -191,6 +191,53 @@ async fn fetch_zhihu(url: &str) -> Result<String, FetchFail> {
     }
 }
 
+/// 话题页下滑加载：一次五篇，页码是个不透明游标。
+pub async fn fetch_topic_more(
+    client: &Client,
+    page_url: &str,
+    paging: &str,
+) -> Result<String, FetchFail> {
+    let api = topic_api_url(page_url, paging)
+        .ok_or_else(|| FetchFail::Message("话题链接里没有话题名".into()))?;
+    let response = client
+        .get(api)
+        .header(REFERER, page_url)
+        .header(ACCEPT, "application/json, text/plain, */*")
+        .send()
+        .await
+        .map_err(|err| FetchFail::Message(format!("网络错误：{err}")))?;
+    let status = response.status();
+    let text = response
+        .text()
+        .await
+        .map_err(|err| FetchFail::Message(format!("读取话题分页失败：{err}")))?;
+    if text.len() > MAX_HTML_BYTES {
+        return Err(FetchFail::Message("话题分页过大".into()));
+    }
+    if !status.is_success() {
+        return Err(FetchFail::Message(format!("HTTP {status}")));
+    }
+    Ok(text)
+}
+
+fn topic_api_url(page_url: &str, paging: &str) -> Option<Url> {
+    let page = Url::parse(page_url).ok()?;
+    let topic = page
+        .query_pairs()
+        .find(|(name, _)| name == "topic")
+        .map(|(_, value)| value.to_string())?;
+    let topic = topic.trim();
+    if topic.is_empty() {
+        return None;
+    }
+    let mut api = Url::parse("https://mp.weixin.qq.com/mp/appmsgtopic").ok()?;
+    api.query_pairs_mut()
+        .append_pair("action", "topic_list")
+        .append_pair("topic", topic)
+        .append_pair("paging", paging);
+    Some(api)
+}
+
 #[cfg(test)]
 fn zhihu_response_needs_page(html: &str) -> bool {
     !zhihu_has_body(html)
@@ -199,6 +246,28 @@ fn zhihu_response_needs_page(html: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn topic_paging_uses_the_topic_name_from_the_link() {
+        let url = topic_api_url(
+            "https://mp.weixin.qq.com/mp/appmsgtopic?from=2&topic=%E4%BA%8C%E6%AC%A1%E5%85%83&scene=1",
+            "CURSOR-1",
+        )
+        .unwrap();
+        assert_eq!(url.path(), "/mp/appmsgtopic");
+        let query: Vec<(String, String)> = url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert!(query.contains(&("action".to_string(), "topic_list".to_string())));
+        assert!(query.contains(&("topic".to_string(), "二次元".to_string())));
+        assert!(query.contains(&("paging".to_string(), "CURSOR-1".to_string())));
+        assert!(url.as_str().contains("topic=%E4%BA%8C%E6%AC%A1%E5%85%83"));
+        assert!(topic_api_url("https://mp.weixin.qq.com/mp/appmsgtopic", "x").is_none());
+        assert!(
+            topic_api_url("https://mp.weixin.qq.com/mp/appmsgtopic?topic=%20%20", "x").is_none()
+        );
+    }
 
     #[test]
     fn zhihu_shell_asks_for_the_open_page() {

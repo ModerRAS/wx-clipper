@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         文章剪藏
 // @namespace    wx-clipper
-// @version      0.3.1
+// @version      0.3.2
 // @description  打开公众号文章、公众号话题或知乎专栏时，把链接发给本地剪藏服务，保存为带本地媒体的 Markdown
 // @match        https://mp.weixin.qq.com/s/*
 // @match        https://mp.weixin.qq.com/s?*
@@ -90,14 +90,16 @@
   }
 
   function post(payload) {
-    setStatus(payload.html ? "服务器抓链接被拦住了，改用当前页面正文…" : "正在剪藏…");
+    setStatus(payload.html
+      ? "服务器抓链接被拦住了，改用当前页面正文…"
+      : isTopic ? "正在剪藏，话题页会一页页往下翻，可能要几分钟…" : "正在剪藏…");
     preview.hidden = true;
     GM_xmlhttpRequest({
       method: "POST",
       url: ENDPOINT,
       data: JSON.stringify(payload),
       headers: { "Content-Type": "application/json" },
-      timeout: 120000,
+      timeout: 900000,
       onload(response) {
         let data = {};
         try { data = JSON.parse(response.responseText || "{}"); } catch (error) { data = {}; }

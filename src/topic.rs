@@ -1,4 +1,7 @@
+use std::collections::HashSet;
+
 use chrono::{DateTime, FixedOffset, Utc};
+use serde_json::Value;
 use url::Url;
 
 use crate::article::{
@@ -8,29 +11,21 @@ use crate::article::{
 
 const CST: i32 = 8 * 3600;
 
+/// 话题分页一次给五篇，翻到这么多页还没完就先停下，避免一条链接跑太久。
+pub const MAX_TOPIC_PAGES: usize = 100;
+
 pub fn topic_has_body(html: &str) -> bool {
     html.contains("window.cgiData") && html.contains("topic_msgs")
 }
 
-pub fn parse_topic(html: &str, source_url: &str) -> Result<Article, ParseError> {
-    if !topic_has_body(html) {
-        if looks_blocked(html) {
-            return Err(ParseError::Blocked);
-        }
-        return Err(ParseError::NoContent);
-    }
-    let data = parse_cgi_data(html).ok_or(ParseError::NoContent)?;
-    let doc = topic_doc(&data).ok_or(ParseError::NoContent)?;
-    if doc.posts.is_empty() {
-        return Err(ParseError::NoContent);
-    }
-    Ok(finish(doc, source_url))
-}
-
-struct TopicDoc {
+/// 话题页第一屏的帖子，以及继续翻页要用的游标。
+pub struct TopicDoc {
     name: String,
     item_count: Option<i64>,
     posts: Vec<Post>,
+    paging: String,
+    seen: HashSet<String>,
+    truncated: bool,
 }
 
 struct Post {
@@ -41,45 +36,115 @@ struct Post {
     images: Vec<String>,
 }
 
-fn topic_doc(root: &Js) -> Option<TopicDoc> {
-    let topic = obj_get(root, "topic")?;
-    let name = as_str(obj_get(topic, "topic").unwrap_or(&Js::Null));
-    let Js::Arr(items) = obj_get(root, "topic_msgs")? else {
-        return None;
-    };
-    let mut seen = std::collections::HashSet::new();
-    let mut posts = Vec::new();
-    for item in items {
-        let Some(post) = post_from(item) else {
-            continue;
-        };
-        if !post.link.is_empty() && !seen.insert(post.link.clone()) {
-            continue;
-        }
-        posts.push(post);
+impl TopicDoc {
+    pub fn paging(&self) -> Option<&str> {
+        (!self.paging.is_empty()).then_some(self.paging.as_str())
     }
-    Some(TopicDoc {
-        name,
-        item_count: obj_get(topic, "item_count")
-            .and_then(as_i64)
-            .filter(|count| *count > 0),
-        posts,
-    })
+
+    pub fn mark_truncated(&mut self) {
+        self.truncated = true;
+    }
+
+    pub fn post_count(&self) -> usize {
+        self.posts.len()
+    }
+
+    /// 合并一页 topic_list 的结果，返回这页新增了几篇。
+    pub fn add_json(&mut self, json: &str) -> Option<usize> {
+        let root: Value = serde_json::from_str(json).ok()?;
+        if !ret_ok(&root) {
+            return None;
+        }
+        let added = root
+            .get("topic_msgs")
+            .and_then(Value::as_array)
+            .map(|items| self.push_posts(items))
+            .unwrap_or(0);
+        self.paging = root
+            .get("topic_paging")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        Some(added)
+    }
+
+    pub fn render(self, source_url: &str) -> Article {
+        finish(self, source_url)
+    }
+
+    fn push_posts(&mut self, items: &[Value]) -> usize {
+        let mut added = 0;
+        for item in items {
+            let Some(post) = post_from(item) else {
+                continue;
+            };
+            if !post.link.is_empty() && !self.seen.insert(post.link.clone()) {
+                continue;
+            }
+            self.posts.push(post);
+            added += 1;
+        }
+        added
+    }
 }
 
-fn post_from(post: &Js) -> Option<Post> {
-    let title = visible_text(obj_get(post, "title").unwrap_or(&Js::Null));
-    let content = visible_text(obj_get(post, "content").unwrap_or(&Js::Null));
-    let digest = visible_text(obj_get(post, "digest").unwrap_or(&Js::Null));
+pub fn topic_from_html(html: &str) -> Result<TopicDoc, ParseError> {
+    if !topic_has_body(html) {
+        if looks_blocked(html) {
+            return Err(ParseError::Blocked);
+        }
+        return Err(ParseError::NoContent);
+    }
+    let root = parse_cgi_data(html).ok_or(ParseError::NoContent)?;
+    let topic = root.get("topic");
+    let mut doc = TopicDoc {
+        name: topic
+            .map(|item| text_field(item, "topic"))
+            .unwrap_or_default(),
+        item_count: topic
+            .and_then(|item| int_field(item, "item_count"))
+            .filter(|count| *count > 0),
+        posts: Vec::new(),
+        paging: String::new(),
+        seen: HashSet::new(),
+        truncated: false,
+    };
+    if let Some(items) = root.get("topic_msgs").and_then(Value::as_array) {
+        doc.push_posts(items);
+    }
+    doc.paging = root
+        .get("topic_paging")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if doc.posts.is_empty() {
+        return Err(ParseError::NoContent);
+    }
+    Ok(doc)
+}
+
+fn ret_ok(root: &Value) -> bool {
+    root.get("base_resp")
+        .and_then(|body| body.get("ret"))
+        .and_then(|ret| {
+            ret.as_i64()
+                .or_else(|| ret.as_str().and_then(|text| text.trim().parse().ok()))
+        })
+        == Some(0)
+}
+
+fn post_from(post: &Value) -> Option<Post> {
+    let title = text_field(post, "title");
+    let content = text_field(post, "content");
+    let digest = text_field(post, "digest");
     let text = if !content.is_empty() { content } else { digest };
-    let account = obj_get(post, "biz_info")
-        .and_then(|info| obj_get(info, "nick_name"))
-        .map(visible_text)
+    let account = post
+        .get("biz_info")
+        .map(|info| text_field(info, "nick_name"))
         .unwrap_or_default();
-    let link = obj_get(post, "jump_url")
-        .map(as_str)
-        .map(|raw| clean_link(&raw))
-        .unwrap_or_default();
+    let link = clean_link(&str_field(post, "jump_url"));
     let images = picture_urls(post);
     if title.is_empty()
         && text.is_empty()
@@ -89,7 +154,8 @@ fn post_from(post: &Js) -> Option<Post> {
     {
         return None;
     }
-    let time = obj_get(post, "send_time")
+    let time = post
+        .get("send_time")
         .and_then(as_i64)
         .map(format_unix)
         .unwrap_or_default();
@@ -117,26 +183,39 @@ fn post_from(post: &Js) -> Option<Post> {
     })
 }
 
-fn picture_urls(post: &Js) -> Vec<String> {
+fn picture_urls(post: &Value) -> Vec<String> {
     let mut urls = Vec::new();
-    if let Some(Js::Arr(items)) = obj_get(post, "picture_info") {
+    if let Some(items) = post.get("picture_info").and_then(Value::as_array) {
         for item in items {
-            let url = obj_get(item, "cdn_url").map(as_str).unwrap_or_default();
+            let url = str_field(item, "cdn_url");
             if !url.is_empty() {
                 urls.push(url);
             }
         }
     }
     if urls.is_empty() {
-        let cover = obj_get(post, "cover_info")
-            .and_then(|info| obj_get(info, "url"))
-            .map(as_str)
+        let cover = post
+            .get("cover_info")
+            .map(|info| str_field(info, "url"))
             .unwrap_or_default();
         if !cover.is_empty() {
             urls.push(cover);
         }
     }
     urls
+}
+
+fn note_line(total: Option<i64>, saved: usize, truncated: bool) -> String {
+    match total {
+        Some(total) if total as usize > saved => {
+            if truncated {
+                format!("话题页标称 {total} 篇，这里保存了 {saved} 篇，分页没有取完。")
+            } else {
+                format!("话题页标称 {total} 篇，服务能翻到的 {saved} 篇都在这里。")
+            }
+        }
+        _ => format!("共 {saved} 篇。"),
+    }
 }
 
 fn meta_line(account: &str, time: &str) -> String {
@@ -154,22 +233,15 @@ fn finish(doc: TopicDoc, source_url: &str) -> Article {
     } else {
         doc.name
     };
-    let note = match doc.item_count {
-        Some(total) if total > doc.posts.len() as i64 => Some(format!(
-            "这个话题共 {total} 篇，这里保存的是页面首次返回的 {} 篇。",
-            doc.posts.len()
-        )),
-        Some(total) => Some(format!("共 {total} 篇。")),
-        None => None,
-    };
+    let note = note_line(doc.item_count, doc.posts.len(), doc.truncated);
     let mut gallery = Gallery::default();
     let mut markdown = String::new();
     let mut html = String::new();
-    if let Some(note) = &note {
-        markdown.push_str(note);
+    if !note.is_empty() {
+        markdown.push_str(&note);
         markdown.push_str("\n\n");
         html.push_str("<p>");
-        html.push_str(&escape_html(note));
+        html.push_str(&escape_html(&note));
         html.push_str("</p>");
     }
     for post in &doc.posts {
@@ -217,7 +289,7 @@ fn finish(doc: TopicDoc, source_url: &str) -> Article {
             html.push_str("\">原文</a></p>");
         }
     }
-    let digest = note.unwrap_or_default();
+    let digest = note;
     let cover = gallery
         .images
         .first()
@@ -277,10 +349,8 @@ fn clean_link(raw: &str) -> String {
     let Ok(mut url) = Url::parse(raw.trim()) else {
         return String::new();
     };
-    if url.scheme() == "http" {
-        if url.set_scheme("https").is_err() {
-            return String::new();
-        }
+    if url.scheme() == "http" && url.set_scheme("https").is_err() {
+        return String::new();
     }
     if url.scheme() != "https" {
         return String::new();
@@ -292,15 +362,27 @@ fn clean_link(raw: &str) -> String {
     url.to_string()
 }
 
-fn as_str(value: &Js) -> String {
-    match value {
-        Js::Str(text) => unescape(text).trim().to_string(),
-        _ => String::new(),
-    }
+fn text_field(value: &Value, key: &str) -> String {
+    let raw = value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(unescape)
+        .unwrap_or_default();
+    strip_tags(&raw).trim().to_string()
 }
 
-fn visible_text(value: &Js) -> String {
-    strip_tags(&as_str(value))
+fn str_field(value: &Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(unescape)
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+fn int_field(value: &Value, key: &str) -> Option<i64> {
+    value.get(key).and_then(as_i64)
 }
 
 fn strip_tags(value: &str) -> String {
@@ -322,21 +404,25 @@ fn strip_tags(value: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn as_i64(value: &Js) -> Option<i64> {
-    match value {
-        Js::Int(number) => Some(*number),
-        Js::Str(text) => text.trim().parse().ok(),
-        _ => None,
-    }
+fn as_i64(value: &Value) -> Option<i64> {
+    value
+        .as_i64()
+        .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
 }
 
-fn obj_get<'a>(value: &'a Js, key: &str) -> Option<&'a Js> {
+fn js_to_value(value: Js) -> Value {
     match value {
-        Js::Obj(fields) => fields
-            .iter()
-            .find(|(name, _)| name == key)
-            .map(|(_, item)| item),
-        _ => None,
+        Js::Null => Value::Null,
+        Js::Bool(flag) => Value::Bool(flag),
+        Js::Int(number) => Value::Number(number.into()),
+        Js::Str(text) => Value::String(text),
+        Js::Arr(items) => Value::Array(items.into_iter().map(js_to_value).collect()),
+        Js::Obj(fields) => Value::Object(
+            fields
+                .into_iter()
+                .map(|(key, item)| (key, js_to_value(item)))
+                .collect(),
+        ),
     }
 }
 
@@ -383,7 +469,7 @@ struct Scan<'a> {
     index: usize,
 }
 
-fn parse_cgi_data(html: &str) -> Option<Js> {
+fn parse_cgi_data(html: &str) -> Option<Value> {
     let marker = "window.cgiData";
     let mut from = 0;
     while let Some(rel) = html[from..].find(marker) {
@@ -391,7 +477,7 @@ fn parse_cgi_data(html: &str) -> Option<Js> {
         let mut scan = Scan { html, index: at };
         scan.skip_ws();
         if scan.consume('=') {
-            return scan.parse_expr();
+            return scan.parse_expr().map(js_to_value);
         }
         from = at;
     }
@@ -697,23 +783,24 @@ window.cgiData = {
       cover_info: { url: '' },
     },
   ],
+  topic_paging: 'PAGE2',
 };
 </script>
 "#;
 
+    fn article_of(html: &str) -> Article {
+        topic_from_html(html)
+            .unwrap()
+            .render("https://mp.weixin.qq.com/mp/appmsgtopic?topic=二次元角色设计")
+    }
+
     #[test]
     fn parses_topic_page_into_posts() {
-        let article = parse_topic(
-            SAMPLE,
-            "https://mp.weixin.qq.com/mp/appmsgtopic?topic=二次元角色设计",
-        )
-        .unwrap();
+        let article = article_of(SAMPLE);
         assert_eq!(article.title, "二次元角色设计");
         assert_eq!(article.account, "微信话题");
-        assert!(article.digest.contains("共 398 篇"));
-        assert!(article
-            .body_markdown
-            .contains("这里保存的是页面首次返回的 2 篇"));
+        assert!(article.digest.contains("398"));
+        assert!(article.body_markdown.contains("服务能翻到的 2 篇都在这里"));
         assert!(article.body_markdown.contains("## 今日份图集"));
         assert!(article
             .body_markdown
@@ -737,19 +824,46 @@ window.cgiData = {
     #[test]
     fn missing_topic_data_is_empty_or_blocked() {
         assert!(matches!(
-            parse_topic(
-                "<html>环境异常</html>",
-                "https://mp.weixin.qq.com/mp/appmsgtopic?topic=a"
-            ),
+            topic_from_html("<html>环境异常</html>"),
             Err(ParseError::Blocked)
         ));
         assert!(matches!(
-            parse_topic(
-                "<html></html>",
-                "https://mp.weixin.qq.com/mp/appmsgtopic?topic=a"
-            ),
+            topic_from_html("<html></html>"),
             Err(ParseError::NoContent)
         ));
+    }
+
+    #[test]
+    fn adds_posts_from_each_topic_list_page() {
+        let mut doc = topic_from_html(SAMPLE).unwrap();
+        assert_eq!(doc.post_count(), 2);
+        assert_eq!(doc.paging(), Some("PAGE2"));
+        let page = r#"{"base_resp":{"ret":0},"topic_msgs":[{"title":"新的一篇","content":"","digest":"新摘要","jump_url":"https://mp.weixin.qq.com/s?__biz=MzA=&mid=3&idx=1&sn=ghi","picture_info":[{"cdn_url":"https://mmbiz.qpic.cn/b.jpg?wx_fmt=jpeg"}],"send_time":"1796633536","biz_info":{"nick_name":"丙"},"cover_info":{"url":""}},{"title":"重复","content":"重复正文","jump_url":"https://mp.weixin.qq.com/s?__biz=MzA=&mid=1&idx=1&sn=abc","send_time":"1796633536","biz_info":{"nick_name":"丁"}}],"topic_paging":""}"#;
+        assert_eq!(doc.add_json(page), Some(1));
+        assert_eq!(doc.paging(), None);
+        assert_eq!(doc.post_count(), 3);
+        let article = doc.render("https://mp.weixin.qq.com/mp/appmsgtopic?topic=二次元角色设计");
+        assert!(article.body_markdown.contains("## 新的一篇"));
+        assert!(article.body_markdown.contains("丙 · 2026-12-07 16:52:16"));
+        assert!(article.body_markdown.contains("新摘要"));
+        assert!(!article.body_markdown.contains("## 重复"));
+        assert_eq!(article.images.len(), 2);
+        assert_eq!(article.images[1].relative_path, "images/img-002.jpg");
+    }
+
+    #[test]
+    fn failed_topic_list_page_stops_pagination() {
+        let mut doc = topic_from_html(SAMPLE).unwrap();
+        assert_eq!(doc.add_json("not json"), None);
+        assert_eq!(doc.add_json(r#"{"base_resp":{"ret":-1}}"#), None);
+    }
+
+    #[test]
+    fn truncated_pagination_says_so() {
+        let mut doc = topic_from_html(SAMPLE).unwrap();
+        doc.mark_truncated();
+        let article = doc.render("https://mp.weixin.qq.com/mp/appmsgtopic?topic=二次元角色设计");
+        assert!(article.digest.contains("分页没有取完"));
     }
 
     #[test]
@@ -758,11 +872,9 @@ window.cgiData = {
             return;
         };
         let html = std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("{path}: {err}"));
-        let article = parse_topic(
-            &html,
-            "https://mp.weixin.qq.com/mp/appmsgtopic?topic=%E4%BA%8C%E6%AC%A1%E5%85%83%E8%A7%92%E8%89%B2%E8%AE%BE%E8%AE%A1",
-        )
-        .unwrap();
+        let article = topic_from_html(&html)
+            .unwrap()
+            .render("https://mp.weixin.qq.com/mp/appmsgtopic?topic=%E4%BA%8C%E6%AC%A1%E5%85%83%E8%A7%92%E8%89%B2%E8%AE%BE%E8%AE%A1");
         assert_eq!(article.title, "二次元角色设计");
         assert!(article.digest.contains("398"));
         assert!(article
