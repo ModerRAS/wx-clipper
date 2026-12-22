@@ -1,0 +1,5 @@
+# 运行期在本机生成的状态，不进版本库
+wechat-popout.log
+wechat-popout-state.json
+wechat-popout-state.json.tmp
+watcher.pid

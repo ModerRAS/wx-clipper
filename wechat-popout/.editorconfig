@@ -1,0 +1,23 @@
+root = true
+
+# Windows PowerShell 5.1 需要 UTF-8 BOM 才能正确读取含中文的脚本。
+[*.ps1]
+charset = utf-8-bom
+end_of_line = lf
+insert_final_newline = true
+
+# 批处理文件保持 CRLF，内容为纯 ASCII。
+[*.cmd]
+charset = utf-8
+end_of_line = crlf
+insert_final_newline = true
+
+[*.md]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+
+[{.gitignore,.editorconfig}]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true

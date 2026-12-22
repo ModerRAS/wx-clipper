@@ -74,6 +74,10 @@ wx-clipper uninstall
 
 在 Windows 上，服务跑在当前登录会话里时，大约每 30 秒查看一次电脑微信里已经打开的文章窗口。每个标签单独在后台复制链接并剪藏，不把窗口拿到前台，也不移动鼠标。同一个标签两次右键至少隔 5 秒。剪藏成功，或确认不是公众号文章之后，不再右键。剪藏页可以打开「剪藏成功后关闭微信内置浏览器页面」。打开后，成功的那一页会用鼠标中键关掉。
 
+## 外弹到默认浏览器（可选，Windows）
+
+`wechat-popout/` 是与上面的自动剪藏相互独立的 Windows 可选小工具，不依赖 `wx-clipper` 服务，也不保存文章：它监听电脑微信的内置浏览器，把其中的网页交给系统默认浏览器打开（Edge 使用新标签），默认在内置窗口存在满 24 小时后请求关闭整个窗口。双击 `wechat-popout/Start-WeChatPopout.cmd` 或 `wechat-popout/Stop-WeChatPopout.cmd` 即可启停；原理、参数、隐私注意和手动配置自启动的方法见 [wechat-popout/README.md](wechat-popout/README.md)。
+
 ## 油猴脚本
 
 1. 浏览器安装 [Tampermonkey](https://www.tampermonkey.net/) 或 Violentmonkey。
