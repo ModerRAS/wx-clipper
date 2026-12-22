@@ -55,27 +55,63 @@ fn watch(runtime: tokio::runtime::Handle, state: Arc<AppState>) -> windows::core
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let _ = OleInitialize(None);
-        let automation: IUIAutomation =
-            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
-        let walker = automation.RawViewWalker()?;
+        // 与外弹线程在应用启动时几乎同时初始化 UIAutomation，RawViewWalker 偶尔会暂时
+        // 返回 E_FAIL。这里重建实例重试，避免一次竞争就让整个自动剪藏线程失效。
+        let mut reported_failure = false;
+        let (automation, walker): (IUIAutomation, IUIAutomationTreeWalker) = loop {
+            if state.shutdown.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let created: windows::core::Result<IUIAutomation> =
+                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER);
+            let initialized = created.and_then(|automation| {
+                let walker = automation.RawViewWalker()?;
+                Ok((automation, walker))
+            });
+            match initialized {
+                Ok(pair) => break pair,
+                Err(err) => {
+                    if !reported_failure {
+                        tracing::warn!("微信窗口监听初始化暂时失败，将自动重试：{err}");
+                        reported_failure = true;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(500));
+        };
+        tracing::info!("微信窗口监听已启动");
         let mut tabs: HashMap<TabKey, TabMemo> = HashMap::new();
         let mut last_mouse: Option<Instant> = None;
-        loop {
+        while !state.shutdown.load(Ordering::Acquire) {
             let started = Instant::now();
-            scan(
-                &runtime,
-                &state,
-                &automation,
-                &walker,
-                &mut tabs,
-                &mut last_mouse,
-            );
-            let elapsed = started.elapsed();
-            if elapsed < SCAN_INTERVAL {
-                thread::sleep(SCAN_INTERVAL - elapsed);
+            let auto_clip = state.auto_clip_enabled.load(Ordering::Relaxed);
+            let popout = state.popout_enabled.load(Ordering::Relaxed);
+            if auto_clip
+                && !popout
+                && state
+                    .ui_busy
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                scan(
+                    &runtime,
+                    &state,
+                    &automation,
+                    &walker,
+                    &mut tabs,
+                    &mut last_mouse,
+                );
+                state.ui_busy.store(false, Ordering::Release);
+            }
+            let mut remaining = SCAN_INTERVAL.saturating_sub(started.elapsed());
+            while !remaining.is_zero() && !state.shutdown.load(Ordering::Acquire) {
+                let step = remaining.min(Duration::from_millis(250));
+                thread::sleep(step);
+                remaining = remaining.saturating_sub(step);
             }
         }
     }
+    Ok(())
 }
 
 fn scan(
@@ -238,6 +274,17 @@ fn collect_tabs(
     walk_tabs(walker, &root, hwnd, window, found, &mut seen);
 }
 
+/// 供外弹模块复用同一套受测的标签枚举：返回从左到右的标签中心点。
+pub(crate) fn tab_points_for_popout(
+    automation: &IUIAutomation,
+    walker: &IUIAutomationTreeWalker,
+    hwnd: HWND,
+) -> Vec<(i32, i32)> {
+    let mut found = Vec::new();
+    collect_tabs(walker, automation, hwnd, &mut found);
+    found.into_iter().map(|tab| (tab.x, tab.y)).collect()
+}
+
 fn walk_tabs(
     walker: &IUIAutomationTreeWalker,
     element: &IUIAutomationElement,
@@ -289,7 +336,7 @@ fn tab_center(element: &IUIAutomationElement, window: RECT) -> Option<(i32, i32)
         && rect.bottom <= window.top + 80
         && rect.left >= window.left.saturating_sub(4)
         && rect.right <= window.right.saturating_add(4);
-    if in_strip && width >= 16 && height >= 16 && height <= 48 {
+    if in_strip && width >= 16 && (16..=48).contains(&height) {
         Some(((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2))
     } else {
         None
@@ -361,6 +408,20 @@ fn copy_article_link(
     result.unwrap_or(Copy::Miss)
 }
 
+/// 供 Rust 外弹模块复用的测试过路径：右键标签 -> 复制链接，返回新的微信文章链接。
+pub(crate) fn copy_link_via_context_menu(
+    automation: &IUIAutomation,
+    walker: &IUIAutomationTreeWalker,
+    hwnd: HWND,
+    x: i32,
+    y: i32,
+) -> Option<String> {
+    match copy_article_link(automation, walker, hwnd, x, y) {
+        Copy::Article(url) => Some(url),
+        _ => None,
+    }
+}
+
 fn native_hwnd(element: &IUIAutomationElement) -> Option<HWND> {
     let hwnd = unsafe { element.CurrentNativeWindowHandle().ok() }?;
     if hwnd.is_invalid() {
@@ -374,13 +435,13 @@ fn rect_center(rect: RECT) -> (i32, i32) {
     ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2)
 }
 
-enum MouseButton {
+pub(crate) enum MouseButton {
     Left,
     Right,
     Middle,
 }
 
-fn post_mouse(target: HWND, x: i32, y: i32, button: MouseButton) {
+pub(crate) fn post_mouse(target: HWND, x: i32, y: i32, button: MouseButton) {
     unsafe {
         let mut at = POINT { x, y };
         if !ScreenToClient(target, &mut at).as_bool() {
@@ -429,7 +490,7 @@ struct WindowList<'a> {
     found: &'a mut Vec<HWND>,
 }
 
-fn wechat_windows() -> Vec<HWND> {
+pub(crate) fn wechat_windows() -> Vec<HWND> {
     let mut found = Vec::new();
     let pids = wechat_pids();
     unsafe {
@@ -480,7 +541,9 @@ fn wechat_pids() -> HashSet<u32> {
         }
         loop {
             let name = wide_prefix(&entry.szExeFile);
-            if name.eq_ignore_ascii_case("WeChatAppEx.exe") {
+            if name.eq_ignore_ascii_case("WeChatAppEx.exe")
+                || name.eq_ignore_ascii_case("Weixin.exe")
+            {
                 pids.insert(entry.th32ProcessID);
             }
             if Process32NextW(snapshot, &mut entry).is_err() {
@@ -591,25 +654,25 @@ fn find_named_in(
     None
 }
 
-fn current_name(element: &IUIAutomationElement) -> String {
+pub(crate) fn current_name(element: &IUIAutomationElement) -> String {
     unsafe { element.CurrentName() }
         .ok()
         .map(|value| bstr_string(&value))
         .unwrap_or_default()
 }
 
-fn current_class(element: &IUIAutomationElement) -> String {
+pub(crate) fn current_class(element: &IUIAutomationElement) -> String {
     unsafe { element.CurrentClassName() }
         .ok()
         .map(|value| bstr_string(&value))
         .unwrap_or_default()
 }
 
-fn current_rect(element: &IUIAutomationElement) -> Option<RECT> {
+pub(crate) fn current_rect(element: &IUIAutomationElement) -> Option<RECT> {
     unsafe { element.CurrentBoundingRectangle().ok() }
 }
 
-fn bstr_string(value: &BSTR) -> String {
+pub(crate) fn bstr_string(value: &BSTR) -> String {
     String::from_utf16_lossy(value)
 }
 
@@ -676,7 +739,7 @@ fn read_clipboard_text() -> Option<String> {
     unsafe {
         OpenClipboard(None).ok()?;
         let handle = GetClipboardData(CF_UNICODETEXT.0 as u32).ok();
-        let text = handle.and_then(|handle| global_text(handle));
+        let text = handle.and_then(global_text);
         let _ = CloseClipboard();
         text
     }

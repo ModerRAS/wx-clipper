@@ -43,13 +43,15 @@ clips/<日期>-<标题>-<id>/
 
 需要 Rust 1.88 或更新版本。目录里的 `rust-toolchain.toml` 会让 rustup 选用当前 stable。
 
+Windows 上的普通用法是直接运行或双击 `wx-clipper.exe`；从源码运行则是 `cargo run --release`。它会进入当前登录用户的托盘，见下面的 [Windows 托盘应用](#windows-托盘应用)。各平台还保留一个前台调试入口：
+
 ```bash
 cargo run --release -- serve
 ```
 
-然后打开 [http://127.0.0.1:17331](http://127.0.0.1:17331)。
+然后打开 [http://127.0.0.1:17331](http://127.0.0.1:17331)。Windows 上托盘也会提供同一个剪藏页面。
 
-也可以不启动服务，直接剪一条链接：
+也可以不启动常驻程序，直接剪一条链接：
 
 ```bash
 cargo run --release -- clip "https://mp.weixin.qq.com/s/98yW8HA6lcp0i5haDJWMbg"
@@ -63,20 +65,58 @@ cargo run --release -- serve --addr 127.0.0.1:17331 --output ~/notes/wechat
 
 环境变量 `WXCLIP_ADDR`、`WXCLIP_OUT` 是同样的默认值。`--force` 会覆盖已经保存过的同一篇。
 
-Windows 上可以装成开机自启的服务。还不是管理员时会弹出系统授权框：
+## Windows 托盘应用
 
-```bash
-wx-clipper install --output clips
-wx-clipper uninstall
+Windows 版运行在当前登录用户的普通桌面会话里，不再安装成 LocalSystem 服务。程序带有纸页和金色剪刀的应用图标；右键任务栏通知区域的图标可以：
+
+- 打开剪藏页面、打开剪藏文件夹；
+- 打开或关闭「自动剪藏公众号文章」；
+- 打开或关闭「网页外弹到默认浏览器」；
+- 设置或移除「登录后自动启动」；
+- 退出。
+
+托盘同时提供剪藏页面、油猴脚本接口和电脑微信的后台监听。默认自动剪藏开启、网页外弹关闭；两者设置保存在输出目录的 `settings.json`。开启网页外弹时自动剪藏会暂停，关掉外弹后自动剪藏会恢复；两个监听通过同一个互斥标记确保不会同时操作微信标签。`serve` 是前台调试入口，在 Windows 上也会启动这两个后台监听，但不会创建托盘图标；正常使用请用托盘。
+
+运行日志在 `%LOCALAPPDATA%\wx-clipper\wx-clipper.log`，网页外弹的去重和计时状态在 `%LOCALAPPDATA%\wx-clipper\wechat-popout-state.json`。日志包含真实页面标题和网址，只应留在本机。
+
+### 登录后自动启动
+
+把 `wx-clipper.exe` 放到固定目录，然后在该目录运行（不需要管理员）：
+
+```powershell
+.\wx-clipper.exe install --addr 127.0.0.1:17331 --output "D:\Notes\wx-clipper"
+.\wx-clipper.exe uninstall
 ```
 
-`uninstall` 只移除服务，不删除已经保存的文章。
+`install` 只是为当前用户写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 里的 `wx-clipper` 值，命令行记住当前 exe 的绝对路径、地址和输出目录；以后登录会直接进入托盘。移动 exe 后要重新运行 `install`。`uninstall` 只移除这个启动项，不删除已经保存的文章；`wx-clipper.exe --help` 可以查看全部命令。
 
-在 Windows 上，服务跑在当前登录会话里时，大约每 30 秒查看一次电脑微信里已经打开的文章窗口。每个标签单独在后台复制链接并剪藏，不把窗口拿到前台，也不移动鼠标。同一个标签两次右键至少隔 5 秒。剪藏成功，或确认不是公众号文章之后，不再右键。剪藏页可以打开「剪藏成功后关闭微信内置浏览器页面」。打开后，成功的那一页会用鼠标中键关掉。
+### 从旧 Windows 服务迁移
 
-## 外弹到默认浏览器（可选，Windows）
+早期版本用管理员权限注册过 LocalSystem 服务。新版不会悄悄停用或删除那个旧服务；旧服务继续监听 17331 时，托盘的 HTTP 服务会绑定失败并弹出错误提示。若旧服务仍在运行，请先：
 
-`wechat-popout/` 是与上面的自动剪藏相互独立的 Windows 可选小工具，不依赖 `wx-clipper` 服务，也不保存文章：它监听电脑微信的内置浏览器，把其中的网页交给系统默认浏览器打开（Edge 使用新标签），默认在内置窗口存在满 24 小时后请求关闭整个窗口。双击 `wechat-popout/Start-WeChatPopout.cmd` 或 `wechat-popout/Stop-WeChatPopout.cmd` 即可启停；原理、参数、隐私注意和手动配置自启动的方法见 [wechat-popout/README.md](wechat-popout/README.md)。
+1. 若旧 PowerShell 外弹监听还在运行，先运行 `wechat-popout\Stop-WeChatPopout.cmd`，不要让它和新版托盘同时操作微信。
+2. 用**管理员**终端停止并删除旧服务登记（或运行旧版 exe 删除它的服务）：
+
+   ```bat
+   sc.exe stop wx-clipper
+   sc.exe delete wx-clipper
+   sc.exe query wx-clipper
+   ```
+
+   删除服务登记不会删除旧 exe、旧文章或旧运行数据。服务名为 `wx-clipper`，旧 exe 也可能位于另一个目录；确认不再需要后再自行清理旧文件。
+3. 启动新版托盘，需要时再运行新版的 `wx-clipper.exe install`。
+
+### 自动剪藏公众号文章
+
+在 Windows 托盘或 `serve` 中运行时，后台大约每 30 秒查看一次电脑微信里已经打开的文章窗口。每个标签单独在后台复制链接并剪藏，不把窗口拿到前台，也不移动鼠标。同一个标签两次右键至少隔 5 秒。剪藏成功，或确认不是公众号文章之后，不再右键。剪藏页可以打开「剪藏成功后关闭微信内置浏览器页面」；打开后，成功的那一页会用鼠标中键关掉。
+
+## 外弹到默认浏览器（Windows）
+
+Windows 托盘已内置原本的网页外弹能力：它监听电脑微信的内置浏览器，把其中新出现的 `http/https` 网页交给系统默认浏览器（默认是 Microsoft Edge 时用 `--new-tab`，其他浏览器退回系统文件关联），然后切回微信原来的标签。它不抓正文、不下载媒体；自动关闭微信内置窗口按整个窗口从首次发现起的存在时长计算，默认满 24 小时用 UI Automation 请求关闭，期间每 30 秒重试，不强制结束进程，也不再有旧脚本的整树「关闭」按钮回退。
+
+公众号文章优先使用微信自己的 `History` 或「复制链接」得到的官方 `/s/<短码>`，默认最多等待 20 秒重试，仍拿不到就放弃这次外弹，绝不把容易触发风控的四参数长链直接发给浏览器。读取 History 时会复制到临时文件并用系统自带的 `winsqlite3.dll` 只读查询，正常用完就删除副本。这个功能默认关闭，右键托盘图标勾选「网页外弹到默认浏览器」后才工作；启用期间自动剪藏暂停。详细的安全边界、行为差异和旧 PowerShell 版的参数仍见 [wechat-popout/README.md](wechat-popout/README.md)。
+
+调试时可在启动托盘前设置 `WXCLIP_POPOUT_STATE`（外弹状态文件路径，旧 PowerShell 的 Version 2 状态可复用）、`WXCLIP_POPOUT_WAIT_MS`（短链等待，2000～120000 毫秒）、`WXCLIP_POPOUT_MAX_AGE_HOURS`（窗口存在时限，0 为不自动关窗）或 `WXCLIP_POPOUT_ALLOW_LONG_FALLBACK=1`（允许长链回退，**不建议**）。常规使用不需要这些环境变量。
 
 ## 油猴脚本
 
@@ -100,4 +140,6 @@ wx-clipper uninstall
 cargo test
 ```
 
-单元测试使用合成的公众号 HTML，不访问网络。
+单元测试使用合成的公众号 HTML、外弹网址和状态样本，不访问网络。
+
+应用图标源文件在 `assets/`：`wx-clipper.ico` 含 16～256 px 的 9 个帧，`wx-clipper-256.png` 是主图，`tray-preview.png` 是浅色/深色任务栏预览；`generate_wx_clipper_icon.py` 用 Pillow 可重现生成。Windows 构建时 `build.rs` 调用 Windows SDK 的 `rc.exe` 把图标资源嵌入 exe（Rust MSVC 开发环境通常已带 SDK；找不到时可用 `RC` 环境变量指定 `rc.exe`），其他平台不执行这一步。

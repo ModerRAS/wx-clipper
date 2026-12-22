@@ -2529,9 +2529,7 @@ fn rewrite_css_value(value: &str, builder: &mut Builder) -> Option<String> {
         rest = &rest[index + 4..];
         let (raw, next) = split_css_url(rest)?;
         rest = next;
-        let Some(url) = normalize_img_url(raw.trim()) else {
-            return None;
-        };
+        let url = normalize_img_url(raw.trim())?;
         match builder.register(MediaKind::Image, &url) {
             Some(path) => {
                 out.push_str("url('");

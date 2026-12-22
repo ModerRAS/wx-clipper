@@ -20,15 +20,71 @@ use crate::store::{self, ClipRecord};
 pub struct AppState {
     pub output: PathBuf,
     pub origin: String,
+    pub addr: String,
     pub client: reqwest::Client,
     pub lock: Mutex<()>,
     pub close_wechat_tab: AtomicBool,
+    pub auto_clip_enabled: AtomicBool,
+    pub popout_enabled: AtomicBool,
+    /// 同一时间只允许一个微信 UI 自动化线程操作标签/剪贴板。
+    pub ui_busy: AtomicBool,
+    /// 托盘退出时通知后台线程收尾。
+    pub shutdown: AtomicBool,
+    pub popout_state_path: PathBuf,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-struct SettingsBody {
+fn auto_clip_default() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct SettingsData {
     #[serde(default)]
     close_wechat_tab: bool,
+    #[serde(default = "auto_clip_default")]
+    auto_clip_enabled: bool,
+    #[serde(default)]
+    popout_enabled: bool,
+}
+
+impl Default for SettingsData {
+    fn default() -> Self {
+        Self {
+            close_wechat_tab: false,
+            auto_clip_enabled: true,
+            popout_enabled: false,
+        }
+    }
+}
+
+impl AppState {
+    pub fn settings_data(&self) -> SettingsData {
+        SettingsData {
+            close_wechat_tab: self.close_wechat_tab.load(Ordering::Relaxed),
+            auto_clip_enabled: self.auto_clip_enabled.load(Ordering::Relaxed),
+            popout_enabled: self.popout_enabled.load(Ordering::Relaxed),
+        }
+    }
+
+    /// 托盘菜单和 HTTP 设置共用同一个 settings.json；同步写一个很小的文件。
+    pub fn persist_settings(&self, auto_clip: bool, popout: bool) -> Result<(), String> {
+        let data = SettingsData {
+            auto_clip_enabled: auto_clip,
+            popout_enabled: popout,
+            ..self.settings_data()
+        };
+        write_settings(&self.output, &data)?;
+        self.auto_clip_enabled.store(auto_clip, Ordering::Relaxed);
+        self.popout_enabled.store(popout, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SettingsPatch {
+    close_wechat_tab: Option<bool>,
+    auto_clip_enabled: Option<bool>,
+    popout_enabled: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -82,14 +138,58 @@ pub async fn serve(
     origin: String,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<(), std::io::Error> {
-    tokio::fs::create_dir_all(&output).await?;
-    let state = Arc::new(AppState {
-        close_wechat_tab: AtomicBool::new(read_close_wechat_tab(&output)),
-        output: output.clone(),
+    let state = prepare_state(&output, origin, addr)?;
+    serve_state(state, addr, shutdown).await
+}
+
+pub fn prepare_state(
+    output: &Path,
+    origin: String,
+    addr: &str,
+) -> Result<Arc<AppState>, std::io::Error> {
+    std::fs::create_dir_all(output)?;
+    let settings = read_settings(output);
+    Ok(Arc::new(AppState {
+        close_wechat_tab: AtomicBool::new(settings.close_wechat_tab),
+        auto_clip_enabled: AtomicBool::new(settings.auto_clip_enabled),
+        popout_enabled: AtomicBool::new(settings.popout_enabled),
+        output: output.to_path_buf(),
         origin,
+        addr: addr.to_string(),
         client: build_client(),
         lock: Mutex::new(()),
-    });
+        ui_busy: AtomicBool::new(false),
+        shutdown: AtomicBool::new(false),
+        popout_state_path: default_popout_state_path(output),
+    }))
+}
+
+fn default_popout_state_path(output: &Path) -> PathBuf {
+    if let Some(path) = std::env::var_os("WXCLIP_POPOUT_STATE") {
+        return PathBuf::from(path);
+    }
+    if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(base)
+            .join("wx-clipper")
+            .join("wechat-popout-state.json");
+    }
+    output.join(".wechat-popout-state.json")
+}
+
+pub async fn serve_state(
+    state: Arc<AppState>,
+    addr: &str,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> Result<(), std::io::Error> {
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    serve_listener(state, listener, shutdown).await
+}
+
+pub async fn serve_listener(
+    state: Arc<AppState>,
+    listener: tokio::net::TcpListener,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> Result<(), std::io::Error> {
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
@@ -101,13 +201,14 @@ pub async fn serve(
         .route("/api/clip", post(clip))
         .route("/api/clips", get(list_clips))
         .route("/api/settings", get(get_settings).post(set_settings))
-        .nest_service("/files", ServeDir::new(output))
+        .nest_service("/files", ServeDir::new(state.output.clone()))
         .layer(DefaultBodyLimit::max(20 * 1024 * 1024))
         .layer(cors);
     #[cfg(windows)]
     crate::wechat_watch::start(state.clone());
+    #[cfg(windows)]
+    crate::popout::start(state.clone());
     let app = app.with_state(state);
-    let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
         .await
@@ -158,50 +259,58 @@ async fn clip(State(state): State<Arc<AppState>>, Json(req): Json<ClipRequest>) 
     }
 }
 
-async fn get_settings(State(state): State<Arc<AppState>>) -> Json<SettingsBody> {
-    Json(SettingsBody {
-        close_wechat_tab: state.close_wechat_tab.load(Ordering::Relaxed),
-    })
+async fn get_settings(State(state): State<Arc<AppState>>) -> Json<SettingsData> {
+    Json(state.settings_data())
 }
 
 async fn set_settings(
     State(state): State<Arc<AppState>>,
-    Json(body): Json<SettingsBody>,
+    Json(patch): Json<SettingsPatch>,
 ) -> Response {
-    if let Err(err) = write_close_wechat_tab(&state.output, body.close_wechat_tab).await {
+    let current = state.settings_data();
+    let next = SettingsData {
+        close_wechat_tab: patch.close_wechat_tab.unwrap_or(current.close_wechat_tab),
+        auto_clip_enabled: patch.auto_clip_enabled.unwrap_or(current.auto_clip_enabled),
+        popout_enabled: patch.popout_enabled.unwrap_or(current.popout_enabled),
+    };
+    if let Err(err) = write_settings(&state.output, &next) {
         return (StatusCode::INTERNAL_SERVER_ERROR, err).into_response();
     }
     state
         .close_wechat_tab
-        .store(body.close_wechat_tab, Ordering::Relaxed);
-    Json(body).into_response()
+        .store(next.close_wechat_tab, Ordering::Relaxed);
+    state
+        .auto_clip_enabled
+        .store(next.auto_clip_enabled, Ordering::Relaxed);
+    state
+        .popout_enabled
+        .store(next.popout_enabled, Ordering::Relaxed);
+    #[cfg(windows)]
+    crate::tray::notify_changed();
+    Json(next).into_response()
 }
 
 fn settings_path(output: &Path) -> PathBuf {
     output.join("settings.json")
 }
 
-fn read_close_wechat_tab(output: &Path) -> bool {
+fn read_settings(output: &Path) -> SettingsData {
     std::fs::read_to_string(settings_path(output))
         .ok()
-        .map(|text| close_wechat_tab_from_json(&text))
-        .unwrap_or(false)
+        .and_then(|text| serde_json::from_str::<SettingsData>(&text).ok())
+        .unwrap_or_default()
 }
 
+#[cfg(test)]
 pub(crate) fn close_wechat_tab_from_json(text: &str) -> bool {
-    serde_json::from_str::<SettingsBody>(text)
+    serde_json::from_str::<SettingsData>(text)
         .map(|body| body.close_wechat_tab)
         .unwrap_or(false)
 }
 
-async fn write_close_wechat_tab(output: &Path, enabled: bool) -> Result<(), String> {
-    let bytes = serde_json::to_vec_pretty(&SettingsBody {
-        close_wechat_tab: enabled,
-    })
-    .map_err(|err| err.to_string())?;
-    tokio::fs::write(settings_path(output), bytes)
-        .await
-        .map_err(|err| err.to_string())
+fn write_settings(output: &Path, data: &SettingsData) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(data).map_err(|err| err.to_string())?;
+    std::fs::write(settings_path(output), bytes).map_err(|err| err.to_string())
 }
 
 async fn list_clips(State(state): State<Arc<AppState>>) -> Response {
@@ -256,24 +365,6 @@ impl ClipResponse {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::close_wechat_tab_from_json;
-
-    #[test]
-    fn missing_settings_keep_wechat_tab_open() {
-        assert!(!close_wechat_tab_from_json(""));
-        assert!(!close_wechat_tab_from_json("{}"));
-        assert!(!close_wechat_tab_from_json("not json"));
-    }
-
-    #[test]
-    fn settings_remember_closing_the_wechat_tab() {
-        assert!(close_wechat_tab_from_json(r#"{"close_wechat_tab":true}"#));
-        assert!(!close_wechat_tab_from_json(r#"{"close_wechat_tab":false}"#));
-    }
-}
-
 impl ClipListItem {
     fn from_record(output: &std::path::Path, record: ClipRecord) -> Self {
         Self {
@@ -289,5 +380,23 @@ impl ClipListItem {
             image_count: record.image_count,
             image_failed: record.image_failed,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::close_wechat_tab_from_json;
+
+    #[test]
+    fn missing_settings_keep_wechat_tab_open() {
+        assert!(!close_wechat_tab_from_json(""));
+        assert!(!close_wechat_tab_from_json("{}"));
+        assert!(!close_wechat_tab_from_json("not json"));
+    }
+
+    #[test]
+    fn settings_remember_closing_the_wechat_tab() {
+        assert!(close_wechat_tab_from_json(r#"{"close_wechat_tab":true}"#));
+        assert!(!close_wechat_tab_from_json(r#"{"close_wechat_tab":false}"#));
     }
 }

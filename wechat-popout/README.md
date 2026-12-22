@@ -1,5 +1,9 @@
 # 微信内置浏览器网页自动外弹
 
+> **旧版保留，正常使用请改用 `wx-clipper.exe` 托盘。** 新版的 Windows 托盘应用已原生内置网页外弹：右键托盘图标勾选「网页外弹到默认浏览器」即可，不需要另装或另启这个 PowerShell 监听；开启后 Rust 自动剪藏会暂停，避免两个监听同时操作微信。Rust 版的常规选项是托盘菜单，没有 `-Once`、`-DryRun`、`-AdoptExisting` 或旧式参数，也不使用原先的整树「关闭」按钮回退；其余行为仍以下文对旧脚本的说明为准。
+>
+> 从旧脚本迁移时，先运行 `Stop-WeChatPopout.cmd` 停掉 PowerShell 监听，并移除为它手工建立的快捷方式。想保留已去重的记录和关窗计时，可在首次勾选外弹前把 `wechat-popout-state.json` 复制到 `%LOCALAPPDATA%\wx-clipper\wechat-popout-state.json`（双方都是 Version 2 字段格式）。本目录保留给旧版兼容、对照和可回退的手动方案。
+
 Windows 下独立运行的 PowerShell 小工具：监听电脑版微信的内置浏览器（`WeChatAppEx.exe`，也识别 `Weixin.exe`）。发现新窗口、新标签，或当前标签打开了新网址时，它读出该窗口中各标签的地址，把可外弹的 `http/https` 网页交给系统默认浏览器，然后切回微信原来的标签。同一个内置浏览器窗口从首次发现起存在满 24 小时后，默认通过 UI Automation 请求关闭整个窗口。
 
 它只负责把网页交给外部浏览器：不抓正文、不下载媒体、不保存文章，也不依赖 `wx-clipper` 服务或油猴脚本。仅支持 Windows，使用系统自带的 Windows PowerShell 5.1，不需要安装 Python、Node、AutoHotkey 等其它组件。
