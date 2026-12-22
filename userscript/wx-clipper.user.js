@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         文章剪藏
 // @namespace    wx-clipper
-// @version      0.3.2
+// @version      0.3.3
 // @description  打开公众号文章、公众号话题或知乎专栏时，把链接发给本地剪藏服务，保存为带本地媒体的 Markdown
 // @match        https://mp.weixin.qq.com/s/*
 // @match        https://mp.weixin.qq.com/s?*
@@ -108,8 +108,12 @@
             setStatus("服务器被微信拦住了，而当前页也没有话题内容。");
             return;
           }
-          if (isWechat && !document.querySelector("#js_content")) {
-            setStatus("服务器被微信拦住了，而当前页也没有正文。");
+          if (
+            isWechat &&
+            !document.querySelector("#js_content") &&
+            !document.documentElement.innerHTML.includes("picture_page_info_list")
+          ) {
+            setStatus("服务器被微信拦住了，而当前页也没有正文或图片消息。");
             return;
           }
           if (isZhihu && !document.querySelector(".Post-RichText, .RichText.ztext")) {

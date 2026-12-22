@@ -14,10 +14,10 @@
 | 公众号 | `#js_name` |
 | 作者 | `#js_author_name` |
 | 发布时间 | 脚本里的 `create_time`（Unix 秒），页面上的时间节点要等 JavaScript 才填上 |
-| 正文 | 公众号是 `#js_content`。知乎专栏是 `.Post-RichText`。话题页是 `window.cgiData` 里的 `topic_msgs` |
+| 正文 | 公众号图文是 `#js_content`，只有图片的图片消息是 `picture_page_info_list` 里每项的 `cdn_url`。知乎专栏是 `.Post-RichText`。话题页是 `window.cgiData` 里的 `topic_msgs` |
 | 图片、音频、视频 | 正文里的 `img`、`audio`、`video`、`source` 和背景图，下载到 `images/`、`audio/`、`video/` |
 
-直接请求有时会遇到「环境异常」。这时油猴脚本会把浏览器里已经打开的页面 HTML 再发一次，服务改用这份正文，不再自己去抓。
+直接请求有时会遇到「环境异常」或微信的 JavaScript 验证页。这时油猴脚本会把浏览器里已经打开的页面 HTML 再发一次，服务改用这份正文，不再自己去抓。图片消息没有 `#js_content`，脚本也会把带图片列表的当前页面发回去。
 
 话题页地址是 `https://mp.weixin.qq.com/mp/appmsgtopic?topic=...`。第一屏的帖子就在页面 HTML 里，往下滑才加载的部分按 `action=topic_list` 一页 5 篇继续取，取完再一起保存。每篇帖子保存标题、账号、时间、文字、图片和原文链接。话题页标的篇数可能比实际能翻到的多，Markdown 开头会写明这次保存了多少篇；篇数多时，翻页和下载图片要几分钟。
 

@@ -5,18 +5,21 @@ use regex::Regex;
 use scraper::{ElementRef, Html, Node, Selector};
 use url::Url;
 
-static CREATE_TIME: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"create_time\s*=\s*["'](\d+)["']"#).expect("create_time regex"));
+static CREATE_TIME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"create_time\s*[:=]\s*["'](\d{9,})["']"#).expect("create_time regex")
+});
 static CREATE_TIME_TEXT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"create_time\s*:\s*'(\d{4}-\d{2}-\d{2} \d{2}:\d{2})'").expect("create_time text")
+    Regex::new(r"create_time\s*:\s*(?:JsDecode\(\s*)?'(\d{4}-\d{2}-\d{2} \d{2}:\d{2})'")
+        .expect("create_time text")
 });
 static MSG_TITLE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"msg_title\s*=\s*'((?:\\'|[^'])*)'"#).expect("msg_title regex"));
 static NICKNAME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"nickname\s*=\s*htmlDecode\("((?:\\.|[^"\\])*)"\)"#).expect("nickname regex")
 });
-static NICK_NAME: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"nick_name\s*:\s*'((?:\\'|[^'])*)'").expect("nick_name regex"));
+static NICK_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"nick_name\s*:\s*(?:JsDecode\(\s*)?'((?:\\'|[^'])*)'").expect("nick_name regex")
+});
 
 const CST: i32 = 8 * 3600;
 
@@ -197,6 +200,18 @@ pub fn looks_blocked(html: &str) -> bool {
         || html.contains("访问过于频繁")
         || html.contains("操作频繁")
         || html.contains("请完成验证")
+        || is_wechat_verify_page(html)
+}
+
+fn is_wechat_verify_page(html: &str) -> bool {
+    html.contains("secitptpage/template/verify")
+        || html.contains("secitptpage/verify.html")
+        || (html.contains("captcha.gtimg.com/TCaptcha.js")
+            && html.contains("poc_sid")
+            && html.contains("poc_token"))
+        || (html.contains("window.cgiData")
+            && html.contains("poc_sid")
+            && html.contains("poc_token"))
 }
 
 fn has_js_content_id(html: &str) -> bool {
@@ -328,9 +343,17 @@ fn published_from_html(html: &str) -> (String, Option<DateTime<FixedOffset>>) {
 }
 
 fn picture_page_urls(html: &str) -> Vec<String> {
-    let Some(start) = find_picture_list(html) else {
-        return Vec::new();
-    };
+    let mut from = 0;
+    while let Some(start) = find_picture_list(html, &mut from) {
+        let urls = scan_picture_list(html, start);
+        if !urls.is_empty() {
+            return urls;
+        }
+    }
+    Vec::new()
+}
+
+fn scan_picture_list(html: &str, start: usize) -> Vec<String> {
     let mut scan = Scan {
         html,
         index: start + 1,
@@ -345,9 +368,9 @@ fn picture_page_urls(html: &str) -> Vec<String> {
                 scan.skip_ws();
                 if scan.consume(':') && key == "cdn_url" {
                     scan.skip_ws();
-                    if let Some(raw) = scan.read_quoted() {
+                    if let Some(raw) = scan.read_value_text() {
                         if let Some(url) = normalize_img_url(&decode_js_string(&raw)) {
-                            if crate::urlutil::is_public_media_url(&url) {
+                            if crate::urlutil::is_public_media_url(&url) && !urls.contains(&url) {
                                 urls.push(url);
                             }
                         }
@@ -373,17 +396,37 @@ fn picture_page_urls(html: &str) -> Vec<String> {
     urls
 }
 
-fn find_picture_list(html: &str) -> Option<usize> {
-    let mut from = 0;
-    while let Some(rel) = html[from..].find("picture_page_info_list") {
-        let at = from + rel + "picture_page_info_list".len();
-        let rest = html[at..].trim_start();
-        if let Some(after_colon) = rest.strip_prefix(':') {
-            if after_colon.trim_start().starts_with('[') {
-                return Some(at + html[at..].find('[')?);
-            }
+fn find_picture_list(html: &str, from: &mut usize) -> Option<usize> {
+    const NAME: &str = "picture_page_info_list";
+    while let Some(rel) = html[*from..].find(NAME) {
+        let name_at = *from + rel;
+        let at = name_at + NAME.len();
+        *from = at;
+        if html[..name_at]
+            .chars()
+            .next_back()
+            .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        {
+            continue;
         }
-        from = at;
+        let rest = html[at..].trim_start();
+        let rest = rest
+            .strip_prefix("\"]")
+            .or_else(|| rest.strip_prefix("']"))
+            .or_else(|| rest.strip_prefix('\"'))
+            .or_else(|| rest.strip_prefix('\''))
+            .unwrap_or(rest);
+        let rest = rest.trim_start();
+        let Some(after_separator) = rest.strip_prefix(':').or_else(|| rest.strip_prefix('='))
+        else {
+            continue;
+        };
+        let after_separator = after_separator.trim_start();
+        if after_separator.starts_with('[') {
+            let bracket_at = html.len() - after_separator.len();
+            *from = bracket_at;
+            return Some(bracket_at);
+        }
     }
     None
 }
@@ -419,6 +462,26 @@ impl Scan<'_> {
         }
     }
 
+    fn read_value_text(&mut self) -> Option<String> {
+        self.skip_ws();
+        if self.rest().starts_with('\'') || self.rest().starts_with('"') {
+            return self.read_quoted();
+        }
+        let wrapper = self.peek_ident()?;
+        if !matches!(wrapper.as_str(), "JsDecode" | "htmlDecode") {
+            return None;
+        }
+        self.skip_ident();
+        self.skip_ws();
+        if !self.consume('(') {
+            return None;
+        }
+        let value = self.read_value_text()?;
+        self.skip_ws();
+        self.consume(')');
+        Some(value)
+    }
+
     fn peek_ident(&self) -> Option<String> {
         let mut ident = String::new();
         for ch in self.rest().chars() {
@@ -449,6 +512,7 @@ impl Scan<'_> {
         let mut out = String::new();
         while let Some(ch) = self.bump() {
             if ch == '\\' {
+                out.push(ch);
                 if let Some(escaped) = self.bump() {
                     out.push(escaped);
                 }
@@ -570,12 +634,98 @@ fn capture_js(html: &str, re: &Regex) -> Option<String> {
 }
 
 fn decode_js_string(raw: &str) -> String {
-    let unescaped = raw
-        .replace("\\/", "/")
-        .replace("\\'", "'")
-        .replace("\\\"", "\"")
-        .replace("\\\\", "\\");
-    html_unescape(&unescaped)
+    html_unescape(&unescape_js(raw))
+}
+
+fn unescape_js(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        let Some(escaped) = chars.next() else {
+            break;
+        };
+        match escaped {
+            '/' => out.push('/'),
+            '\'' => out.push('\''),
+            '"' => out.push('"'),
+            '\\' => out.push('\\'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'b' => out.push('\u{0008}'),
+            'f' => out.push('\u{000c}'),
+            'v' => out.push('\u{000b}'),
+            '0' => out.push('\0'),
+            'x' => {
+                if let Some(value) = read_hex(&mut chars, 2).and_then(char::from_u32) {
+                    out.push(value);
+                }
+            }
+            'u' => {
+                if let Some(value) = read_unicode_escape(&mut chars) {
+                    out.push(value);
+                }
+            }
+            '\n' => {}
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn read_hex(chars: &mut impl Iterator<Item = char>, count: usize) -> Option<u32> {
+    let mut value = 0u32;
+    for _ in 0..count {
+        value = value.checked_mul(16)? + chars.next()?.to_digit(16)?;
+    }
+    Some(value)
+}
+
+fn read_unicode_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<char> {
+    let mut value = if chars.peek() == Some(&'{') {
+        chars.next();
+        let mut value = 0u32;
+        let mut digits = 0;
+        while let Some(&next) = chars.peek() {
+            if next == '}' {
+                chars.next();
+                break;
+            }
+            value = value.checked_mul(16)?.checked_add(next.to_digit(16)?)?;
+            chars.next();
+            digits += 1;
+            if digits > 6 {
+                return None;
+            }
+        }
+        if digits == 0 {
+            return None;
+        }
+        value
+    } else {
+        read_hex(chars, 4)?
+    };
+    if (0xD800..=0xDBFF).contains(&value) {
+        let mut lookahead = chars.clone();
+        if lookahead.next() == Some('\\') && lookahead.next() == Some('u') {
+            if let Some(low) = read_hex(&mut lookahead, 4) {
+                if (0xDC00..=0xDFFF).contains(&low) {
+                    *chars = lookahead;
+                    value = 0x10000 + ((value - 0xD800) << 10) + (low - 0xDC00);
+                }
+            }
+        }
+    }
+    char::from_u32(value)
 }
 
 fn html_unescape(raw: &str) -> String {
@@ -2872,5 +3022,120 @@ picture_page_info_list: [{ cdn_url: 'https://mmbiz.qpic.cn/mmbiz_jpg/aaa/0?wx_fm
             parse_article(html, "https://mp.weixin.qq.com/s/pic"),
             Err(ParseError::NoContent)
         ));
+    }
+
+    #[test]
+    fn parses_real_world_picture_message_assignment() {
+        let html = r##"<html><head>
+<meta property="og:title" content="新能源车均价创6年新低" />
+<meta property="og:image" content="https://mmbiz.qpic.cn/mmbiz_jpg/cover/0?wx_fmt=jpeg" />
+</head><body>
+<script>
+window.picture_page_info_list = [
+  {
+    width: '1201' * 1,
+    cdn_url: 'https://mmbiz.qpic.cn/mmbiz_png/first/0?wx_fmt=png\x26amp;from=appmsg',
+    watermark_info: { cdn_url: 'http://mmbiz.qpic.cn/mmbiz_png/mark/0?wx_fmt=png', is_uploader: 'true' === 'true', },
+  },
+  {
+    cdn_url: 'https://mmbiz.qpic.cn/mmbiz_jpg/second/0?wx_fmt=jpeg\x26amp;from=appmsg',
+    live_photo: { vid: '', type: '0' * 1, format_info: [] },
+  },
+  {
+    cdn_url: 'https://mmbiz.qpic.cn/mmbiz_png/first/0?wx_fmt=png\x26amp;from=appmsg',
+  }
+];
+window.cgiData = {
+  nick_name: JsDecode('36\u6c2a'),
+  create_time: JsDecode('2025-11-05 18:30'),
+  picture_page_info_list: [
+    { cdn_url: JsDecode('https://mmbiz.qpic.cn/mmbiz_png/first/0?wx_fmt=png\x26amp;from=appmsg'), width: '1201' * 1, watermark_info: { cdn_url: JsDecode('https://mmbiz.qpic.cn/mmbiz_png/mark2/0?wx_fmt=png') } },
+    { cdn_url: JsDecode('https://mmbiz.qpic.cn/mmbiz_jpg/second/0?wx_fmt=jpeg\x26amp;from=appmsg') }
+  ]
+};
+</script>
+</body></html>"##;
+        assert!(wechat_has_body(html));
+        assert!(!looks_blocked(html));
+        let article = parse_article(html, "https://mp.weixin.qq.com/s/pic").unwrap();
+        assert_eq!(article.title, "新能源车均价创6年新低");
+        assert_eq!(article.account, "36氪");
+        assert_eq!(article.published_display, "2025-11-05 18:30:00");
+        assert_eq!(
+            article.body_markdown,
+            "![图片](images/img-001.png)\n\n![图片](images/img-002.jpg)\n"
+        );
+        assert_eq!(article.images.len(), 2);
+        assert_eq!(
+            article.images[0].url,
+            "https://mmbiz.qpic.cn/mmbiz_png/first/0?wx_fmt=png&from=appmsg"
+        );
+        assert_eq!(
+            article.images[1].url,
+            "https://mmbiz.qpic.cn/mmbiz_jpg/second/0?wx_fmt=jpeg&from=appmsg"
+        );
+        assert!(!article.body_markdown.contains("mark"));
+        assert!(article.cover.contains("cover"));
+    }
+
+    #[test]
+    fn reads_first_usable_jsdecode_picture_list() {
+        let html = r##"<html><body><script>
+window.cgiData = { picture_page_info_list: [] };
+window.cgiData = {
+  nick_name: JsDecode('\u8d8b\u52bf\u52a8\u7269\u5c0f\u7a0b\u5e8f\u8bf4\u660e\u4e66'),
+  create_time: JsDecode('2025-12-18 09:05'),
+  picture_page_info_list: [
+    {
+      cdn_url: JsDecode('https://mmbiz.qpic.cn/mmbiz_jpg/configfirst/0?wx_fmt=jpeg\x26amp;from=appmsg'),
+      watermark_info: { cdn_url: JsDecode('https://mmbiz.qpic.cn/mmbiz_jpg/watermark/0?wx_fmt=png') }
+    }
+  ]
+};
+window.picture_page_info_list = [ { cdn_url: 'https://mmbiz.qpic.cn/mmbiz_jpg/directlater/0?wx_fmt=jpeg' } ];
+</script></body></html>"##;
+        assert!(wechat_has_body(html));
+        let article = parse_article(html, "https://mp.weixin.qq.com/s/pic").unwrap();
+        assert_eq!(article.title, "未命名文章");
+        assert_eq!(article.account, "趋势动物小程序说明书");
+        assert_eq!(article.published_display, "2025-12-18 09:05:00");
+        assert_eq!(article.body_markdown, "![图片](images/img-001.jpg)\n");
+        assert_eq!(article.images.len(), 1);
+        assert!(article.images[0]
+            .url
+            .contains("configfirst/0?wx_fmt=jpeg&from=appmsg"));
+        assert!(!article.body_markdown.contains("directlater"));
+        assert!(!article.body_markdown.contains("watermark"));
+    }
+
+    #[test]
+    fn reads_unix_create_time_with_colon() {
+        let html = r#"<div id="js_content"><p>正文</p></div><script>create_time: '1762338600' * 1,</script>"#;
+        let article = parse_article(html, "https://mp.weixin.qq.com/s/abc").unwrap();
+        assert_eq!(article.published_display, "2025-11-05 18:30:00");
+    }
+
+    #[test]
+    fn new_wechat_verification_shell_is_blocked() {
+        let html = r##"<!DOCTYPE html><html><head>
+<script type="text/javascript" src="https://captcha.gtimg.com/TCaptcha.js"></script>
+</head><body>
+<div id="tips" style="display:none;"></div>
+<script>var PAGE_MID='mmbizwap:secitptpage/verify.html';</script>
+<script>
+window.cgiData = {
+    register_code : "0" * 1,
+    target_url : "https://mp.weixin.qq.com/s?__biz=abc\\x26amp;mid=1",
+    poc_sid : "sid",
+    timeout_ms : "30000" * 1,
+    poc_token : "token",
+}
+</script></body></html>"##;
+        assert!(!wechat_has_body(html));
+        assert!(looks_blocked(html));
+        assert_eq!(
+            parse_article(html, "https://mp.weixin.qq.com/s/abc").unwrap_err(),
+            ParseError::Blocked
+        );
     }
 }
