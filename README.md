@@ -39,7 +39,7 @@ clips/<日期>-<标题>-<id>/
 
 ## 运行
 
-没有 Rust 时，从 [Releases](https://github.com/ModerRAS/wx-clipper/releases) 下载对应系统的压缩包。Windows 解压后是 `wx-clipper.exe`，macOS 和 Linux 解压后是 `wx-clipper`。同页的 `SHA256SUMS` 用来核对文件。
+没有 Rust 时，从 [Releases](https://github.com/ModerRAS/wx-clipper/releases) 下载对应系统的包。Windows x64 推荐下载 `wx-clipper-<版本>-x64-setup.exe`（Inno Setup 安装包），也可以下载压缩包解压出 `wx-clipper.exe`；Windows ARM64 目前使用压缩包。macOS 和 Linux 压缩包解压后是 `wx-clipper`。同页的 `SHA256SUMS` 用来核对文件。
 
 需要 Rust 1.88 或更新版本。目录里的 `rust-toolchain.toml` 会让 rustup 选用当前 stable。
 
@@ -79,7 +79,25 @@ Windows 版运行在当前登录用户的普通桌面会话里，不再安装成
 
 运行日志在 `%LOCALAPPDATA%\wx-clipper\wx-clipper.log`，网页外弹去重和每标签页首次发现时间在 `%LOCALAPPDATA%\wx-clipper\wechat-popout-state.json`。日志包含真实页面标题和网址，只应留在本机。
 
-### 登录后自动启动
+### 用 Inno Setup 安装包安装
+
+Releases 里的 x64 安装包由 `installer/wx-clipper.iss` 生成，按当前用户安装，不需要管理员权限：
+
+- 默认安装到 `%LOCALAPPDATA%\Programs\wx-clipper`，不会覆盖其他目录里以前单独下载的 exe。
+- 在开始菜单创建 `wx-clipper` 快捷方式和卸载入口，桌面快捷方式可选。快捷方式启动托盘，并把剪藏库指向「文档」下的 `wx-clipper\clips`（若系统把文档重定向到 OneDrive，就跟随重定向后的文档目录）。
+- 首次安装默认勾选「登录后自动启动」，安装程序调用应用自己的 `install`，写入当前用户启动项，之后可从托盘菜单修改。升级不会重新打开你已经在托盘里关掉的自启。
+- 可在 Windows「已安装的应用」或开始菜单卸载。卸载先调用应用的 `uninstall` 移除登录自启，再删除 exe、快捷方式和卸载登记；已经剪藏的文章、`settings.json`、网页外弹与标签页计时状态、日志都保留。
+- 安装包不会替你停用或删除以前的 LocalSystem 服务。如果旧服务还在，仍须先按下面的迁移步骤清理，再启动新版托盘。
+
+从源码生成安装包前先构建好 x64 release（`cargo build --release --locked`），再运行：
+
+```powershell
+./.github/scripts/build-installer.ps1
+```
+
+需要 Inno Setup 6.3+ 的 `ISCC.exe`（加入 PATH，或设置 `INNO_SETUP_COMPILER`）。脚本读取 `Cargo.toml` 版本与目标目录的 exe，生成 `dist\wx-clipper-<版本>-x64-setup.exe`。发布流水线的 Windows x64 构建也会自动生成并上传该安装包。
+
+### 登录后自动启动（直接运行 exe）
 
 把 `wx-clipper.exe` 放到固定目录，然后在该目录运行（不需要管理员）：
 
@@ -104,7 +122,7 @@ Windows 版运行在当前登录用户的普通桌面会话里，不再安装成
    ```
 
    删除服务登记不会删除旧 exe、旧文章或旧运行数据。服务名为 `wx-clipper`，旧 exe 也可能位于另一个目录；确认不再需要后再自行清理旧文件。
-3. 启动新版托盘，需要时再运行新版的 `wx-clipper.exe install`。
+3. 启动新版托盘（或运行上面的安装包）；直接用 exe 时，需要时再运行新版的 `wx-clipper.exe install`。
 
 ### 自动剪藏公众号文章
 
