@@ -125,6 +125,8 @@
       <button id="save-tab-timeout" type="button">保存时限</button>
     </div>
     <div id="tab-timeout-message" class="timeout-message" role="status" aria-live="polite"></div>
+    <label class="check" style="margin-top: 12px"><input id="auto-update" type="checkbox"> 自动更新（后台检查并校验安装包，剪藏空闲时重启安装）</label>
+    <div id="update-status" class="timeout-message" role="status" aria-live="polite"></div>
   </section>
   <section class="card" id="list-card">
     <div class="list-head">
@@ -353,6 +355,8 @@ const timeoutSeconds = document.querySelector("#tab-timeout-seconds");
 const saveTabTimeout = document.querySelector("#save-tab-timeout");
 const tabTimeoutMessage = document.querySelector("#tab-timeout-message");
 const MAX_TAB_TIMEOUT_SECONDS = 7 * 24 * 60 * 60;
+const autoUpdate = document.querySelector("#auto-update");
+const updateStatus = document.querySelector("#update-status");
 
 function showTimeoutMessage(text, kind = "") {
   tabTimeoutMessage.textContent = text;
@@ -390,6 +394,7 @@ async function loadSettings() {
     if (!response.ok) return;
     const data = await response.json();
     closeWechatTab.checked = Boolean(data.close_wechat_tab);
+    autoUpdate.checked = data.auto_update_enabled !== false;
     const total = setTabTimeoutInputs(data.tab_timeout_seconds ?? 1800);
     showTimeoutMessage(`当前生效：${formatTabTimeout(total)}。`);
   } catch (error) {}
@@ -436,8 +441,50 @@ closeWechatTab.addEventListener("change", async () => {
   }
 });
 
+async function loadUpdateStatus() {
+  try {
+    const response = await fetch("/api/update");
+    if (!response.ok) return;
+    const data = await response.json();
+    const labels = {
+      idle: "尚未检查更新",
+      checking: "正在检查更新…",
+      downloading: "正在下载更新…",
+      ready: "更新已校验，等待空闲后安装重启",
+      installing: "正在重启安装更新…",
+      up_to_date: "当前已是最新版本",
+      disabled: "自动更新未启用",
+      error: "更新检查失败",
+    };
+    const phase = labels[data.phase] || "尚未检查更新";
+    const version = data.phase === "up_to_date" || data.phase === "disabled"
+      ? `（当前 ${data.current_version}）`
+      : data.latest_version ? `（${data.current_version} → v${data.latest_version}）` : `（当前 ${data.current_version}）`;
+    updateStatus.textContent = `${phase}${version}${data.phase === "error" && data.message ? `：${data.message}` : ""}`;
+    updateStatus.className = `timeout-message ${data.phase === "error" ? "error" : data.phase === "up_to_date" || data.phase === "ready" ? "ok" : ""}`.trim();
+  } catch (error) {}
+}
+
+autoUpdate.addEventListener("change", async () => {
+  const enabled = autoUpdate.checked;
+  try {
+    const response = await fetch("/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ auto_update_enabled: enabled }),
+    });
+    if (!response.ok) throw new Error("save");
+  } catch (error) {
+    autoUpdate.checked = !enabled;
+    showBanner("自动更新设置没有保存。", true);
+  }
+  await loadUpdateStatus();
+});
+
 loadClips();
 loadSettings();
+loadUpdateStatus();
+setInterval(loadUpdateStatus, 30000);
 </script>
 </body>
 </html>

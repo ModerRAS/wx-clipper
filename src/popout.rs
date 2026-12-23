@@ -29,8 +29,8 @@ use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, SW_SHOWN
 
 use crate::server::AppState;
 use crate::wechat_watch::{
-    browser_tabs_for_popout, copy_link_via_context_menu, current_class, current_name, post_mouse,
-    wechat_windows, BrowserTab, MouseButton,
+    browser_tabs_for_popout, copy_link_via_context_menu, current_class, current_control_type,
+    current_name, is_document_element, post_mouse, wechat_windows, BrowserTab, MouseButton,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(600);
@@ -759,7 +759,7 @@ fn find_document(
     if *seen > 600 {
         return None;
     }
-    if current_class(element) == "Document" {
+    if is_document_element(&current_class(element), current_control_type(element)) {
         let value: windows::core::Result<IUIAutomationValuePattern> =
             unsafe { element.GetCurrentPatternAs(UIA_ValuePatternId) };
         if let Ok(pattern) = value {

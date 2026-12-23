@@ -23,6 +23,7 @@ use windows::Win32::System::Ole::{
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTreeWalker,
+    UIA_DocumentControlTypeId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -689,6 +690,19 @@ pub(crate) fn current_class(element: &IUIAutomationElement) -> String {
         .unwrap_or_default()
 }
 
+/// 更新后的微信使用 Chromium 无障碍树：正文 Document 的 ClassName 为空，
+/// 只能靠 ControlType 识别；旧版仍保留 ClassName == "Document"。
+pub(crate) fn is_document_element(class_name: &str, control_type: Option<i32>) -> bool {
+    class_name == "Document"
+        || (class_name.is_empty() && control_type == Some(UIA_DocumentControlTypeId.0))
+}
+
+pub(crate) fn current_control_type(element: &IUIAutomationElement) -> Option<i32> {
+    unsafe { element.CurrentControlType() }
+        .ok()
+        .map(|value| value.0)
+}
+
 pub(crate) fn current_rect(element: &IUIAutomationElement) -> Option<RECT> {
     unsafe { element.CurrentBoundingRectangle().ok() }
 }
@@ -795,7 +809,7 @@ fn wide_prefix(value: &[u16]) -> String {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{click_is_due, is_article_class, point_lparam};
+    use super::{click_is_due, is_article_class, is_document_element, point_lparam};
 
     #[test]
     fn article_page_classes_match() {
@@ -811,6 +825,17 @@ mod tests {
         assert!(!is_article_class("Chrome_WidgetWin_0"));
         assert!(!is_article_class("OmniboxViewViews"));
         assert!(!is_article_class(""));
+    }
+
+    #[test]
+    fn document_roots_match_old_and_updated_wechat() {
+        assert!(is_document_element("Document", None));
+        assert!(is_document_element("", Some(50030)));
+        assert!(is_document_element("Document", Some(50030)));
+        assert!(!is_document_element("", Some(50033)));
+        assert!(!is_document_element("Chrome_WidgetWin_0", Some(50030)));
+        assert!(!is_document_element("", None));
+        assert!(is_document_element("Document", Some(50033)));
     }
 
     #[test]

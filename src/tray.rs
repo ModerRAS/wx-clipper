@@ -24,6 +24,7 @@ use crate::server::AppState;
 const TRAY_ID: u32 = 1;
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_REFRESH: u32 = WM_APP + 2;
+const WM_RESTART_FOR_UPDATE: u32 = WM_APP + 3;
 const TRAY_CLASS: PCWSTR = w!("WxClipperTrayHost");
 
 const ID_HOME: usize = 101;
@@ -31,6 +32,7 @@ const ID_FOLDER: usize = 102;
 const ID_AUTO_CLIP: usize = 201;
 const ID_POPOUT: usize = 202;
 const ID_AUTOSTART: usize = 203;
+const ID_AUTO_UPDATE: usize = 205;
 const ID_EXIT: usize = 204;
 
 static APP: OnceLock<Arc<AppState>> = OnceLock::new();
@@ -154,11 +156,28 @@ fn open_folder() {
         .spawn();
 }
 
+/// 由更新线程在下载校验完成且剪藏空闲时请求；真正的安装发生在优雅退出之后。
+pub fn request_update_restart() -> bool {
+    let Some(hwnd) = TRAY_HWND.load(Ordering::Relaxed).checked_nonzero() else {
+        return false;
+    };
+    unsafe {
+        PostMessageW(
+            Some(hwnd_from_raw(hwnd)),
+            WM_RESTART_FOR_UPDATE,
+            WPARAM(0),
+            LPARAM(0),
+        )
+        .is_ok()
+    }
+}
+
 fn show_menu(hwnd: HWND) {
     let Some(state) = state() else { return };
     let auto = state.auto_clip_enabled.load(Ordering::Relaxed);
     let pop = state.popout_enabled.load(Ordering::Relaxed);
     let autostart = crate::autostart::enabled_for(&state.addr, &state.output);
+    let auto_update = state.auto_update_enabled.load(Ordering::Relaxed);
     let build = || -> windows::core::Result<()> {
         unsafe {
             let menu = CreatePopupMenu()?;
@@ -175,6 +194,12 @@ fn show_menu(hwnd: HWND) {
             let _ = AppendMenuW(menu, checked(pop), ID_POPOUT, w!("网页外弹到默认浏览器"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, checked(autostart), ID_AUTOSTART, w!("登录后自动启动"));
+            let _ = AppendMenuW(
+                menu,
+                checked(auto_update),
+                ID_AUTO_UPDATE,
+                w!("自动更新（后台检查、下载并重启安装）"),
+            );
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, w!("退出 wx-clipper"));
             let mut point = POINT::default();
@@ -227,6 +252,13 @@ fn handle_command(id: usize) {
                 Err(err) => show_error(&format!("修改登录后自动启动失败：{err}")),
             }
         }
+        ID_AUTO_UPDATE => {
+            let new = !state.auto_update_enabled.load(Ordering::Relaxed);
+            match state.persist_auto_update(new) {
+                Ok(()) => refresh_icon(),
+                Err(err) => show_error(&format!("保存自动更新设置失败：{err}")),
+            }
+        }
         ID_EXIT => unsafe { PostQuitMessage(0) },
         _ => {}
     }
@@ -254,6 +286,12 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_REFRESH => {
             update_icon(hwnd);
+            LRESULT(0)
+        }
+        WM_RESTART_FOR_UPDATE => {
+            if crate::update::approve_restart() {
+                unsafe { PostQuitMessage(0) };
+            }
             LRESULT(0)
         }
         WM_DESTROY => {

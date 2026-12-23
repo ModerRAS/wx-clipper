@@ -37,6 +37,8 @@ pub struct AppState {
     pub popout_enabled: AtomicBool,
     /// 每个微信内置浏览器标签页从首次发现起保留的秒数；0 表示关闭超时清理。
     pub tab_timeout_seconds: AtomicU64,
+    /// 是否在后台检查并安装新版本；默认开启。
+    pub auto_update_enabled: AtomicBool,
     /// 同一时间只允许一个微信 UI 自动化线程操作标签/剪贴板。
     pub ui_busy: AtomicBool,
     /// 托盘退出时通知后台线程收尾。
@@ -45,6 +47,10 @@ pub struct AppState {
 }
 
 fn auto_clip_default() -> bool {
+    true
+}
+
+fn auto_update_default() -> bool {
     true
 }
 
@@ -58,6 +64,8 @@ pub(crate) struct SettingsData {
     popout_enabled: bool,
     #[serde(default = "tab_timeout_default")]
     pub(crate) tab_timeout_seconds: u64,
+    #[serde(default = "auto_update_default")]
+    auto_update_enabled: bool,
 }
 
 impl Default for SettingsData {
@@ -67,6 +75,7 @@ impl Default for SettingsData {
             auto_clip_enabled: true,
             popout_enabled: false,
             tab_timeout_seconds: DEFAULT_TAB_TIMEOUT_SECONDS,
+            auto_update_enabled: true,
         }
     }
 }
@@ -78,6 +87,7 @@ impl AppState {
             auto_clip_enabled: self.auto_clip_enabled.load(Ordering::Relaxed),
             popout_enabled: self.popout_enabled.load(Ordering::Relaxed),
             tab_timeout_seconds: self.tab_timeout_seconds.load(Ordering::Relaxed),
+            auto_update_enabled: self.auto_update_enabled.load(Ordering::Relaxed),
         }
     }
 
@@ -93,6 +103,16 @@ impl AppState {
         self.popout_enabled.store(popout, Ordering::Relaxed);
         Ok(())
     }
+
+    pub fn persist_auto_update(&self, enabled: bool) -> Result<(), String> {
+        let data = SettingsData {
+            auto_update_enabled: enabled,
+            ..self.settings_data()
+        };
+        write_settings(&self.output, &data)?;
+        self.auto_update_enabled.store(enabled, Ordering::Relaxed);
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -101,6 +121,7 @@ struct SettingsPatch {
     auto_clip_enabled: Option<bool>,
     popout_enabled: Option<bool>,
     tab_timeout_seconds: Option<u64>,
+    auto_update_enabled: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -170,6 +191,7 @@ pub fn prepare_state(
         auto_clip_enabled: AtomicBool::new(settings.auto_clip_enabled),
         popout_enabled: AtomicBool::new(settings.popout_enabled),
         tab_timeout_seconds: AtomicU64::new(settings.tab_timeout_seconds),
+        auto_update_enabled: AtomicBool::new(settings.auto_update_enabled),
         output: output.to_path_buf(),
         origin,
         addr: addr.to_string(),
@@ -218,6 +240,7 @@ pub async fn serve_listener(
         .route("/api/clip", post(clip))
         .route("/api/clips", get(list_clips))
         .route("/api/settings", get(get_settings).post(set_settings))
+        .route("/api/update", get(update_status))
         .nest_service("/files", ServeDir::new(state.output.clone()))
         .layer(DefaultBodyLimit::max(20 * 1024 * 1024))
         .layer(cors);
@@ -240,6 +263,10 @@ async fn health() -> Json<serde_json::Value> {
         "ok": true,
         "version": env!("CARGO_PKG_VERSION")
     }))
+}
+
+async fn update_status(State(state): State<Arc<AppState>>) -> Json<crate::update::UpdateStatus> {
+    Json(crate::update::status(&state))
 }
 
 async fn userscript(State(state): State<Arc<AppState>>) -> Response {
@@ -301,6 +328,9 @@ async fn set_settings(
         tab_timeout_seconds: patch
             .tab_timeout_seconds
             .unwrap_or(current.tab_timeout_seconds),
+        auto_update_enabled: patch
+            .auto_update_enabled
+            .unwrap_or(current.auto_update_enabled),
     };
     if let Err(err) = write_settings(&state.output, &next) {
         return (StatusCode::INTERNAL_SERVER_ERROR, err).into_response();
@@ -317,6 +347,9 @@ async fn set_settings(
     state
         .tab_timeout_seconds
         .store(next.tab_timeout_seconds, Ordering::Relaxed);
+    state
+        .auto_update_enabled
+        .store(next.auto_update_enabled, Ordering::Relaxed);
     #[cfg(windows)]
     crate::tray::notify_changed();
     Json(next).into_response()

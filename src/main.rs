@@ -17,6 +17,8 @@ mod topic;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod tray;
+#[allow(unsafe_code)]
+mod update;
 mod urlutil;
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -280,6 +282,8 @@ fn run_tray(opts: Opts) -> ExitCode {
         server::serve_listener(server_state, listener, shutdown).await
     });
 
+    #[cfg(windows)]
+    update::start(&runtime, Arc::clone(&state));
     let tray_result = tray::run(Arc::clone(&state));
     state
         .shutdown
@@ -290,6 +294,11 @@ fn run_tray(opts: Opts) -> ExitCode {
     std::thread::sleep(Duration::from_millis(100));
     runtime.shutdown_timeout(Duration::from_secs(2));
     tracing::info!("wx-clipper 托盘已退出");
+    #[cfg(windows)]
+    if let Err(err) = update::finish_restart() {
+        tray::show_error(&format!("无法安装更新：{err}"));
+        return ExitCode::from(1);
+    }
     if let Err(err) = tray_result {
         tray::show_error(&format!("托盘启动失败：{err}"));
         return ExitCode::from(1);
