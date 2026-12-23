@@ -2,10 +2,10 @@
 ; Installs for the current user only; no administrator rights are required.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.3.2"
+  #define MyAppVersion "0.4.0"
 #endif
 #ifndef MyVersionInfoVersion
-  #define MyVersionInfoVersion "0.3.2.0"
+  #define MyVersionInfoVersion "0.4.0.0"
 #endif
 #ifndef MySourceDir
   #define MySourceDir "..\target\release"
