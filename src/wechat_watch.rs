@@ -86,29 +86,35 @@ fn watch(runtime: tokio::runtime::Handle, state: Arc<AppState>) -> windows::core
             let started = Instant::now();
             let auto_clip = state.auto_clip_enabled.load(Ordering::Relaxed);
             let popout = state.popout_enabled.load(Ordering::Relaxed);
-            if auto_clip
-                && !popout
-                && state
+            if auto_clip && !popout {
+                if state
                     .ui_busy
                     .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
-            {
-                scan(
-                    &runtime,
-                    &state,
-                    &automation,
-                    &walker,
-                    &mut tabs,
-                    &mut last_mouse,
-                );
-                state.ui_busy.store(false, Ordering::Release);
+                {
+                    scan(
+                        &runtime,
+                        &state,
+                        &automation,
+                        &walker,
+                        &mut tabs,
+                        &mut last_mouse,
+                    );
+                    state.ui_busy.store(false, Ordering::Release);
+                    let mut remaining = SCAN_INTERVAL.saturating_sub(started.elapsed());
+                    while !remaining.is_zero() && !state.shutdown.load(Ordering::Acquire) {
+                        let step = remaining.min(Duration::from_millis(250));
+                        thread::sleep(step);
+                        remaining = remaining.saturating_sub(step);
+                    }
+                } else {
+                    // 按标签页超时清理只短暂占用 ui_busy；自动剪藏稍后重试，而不是错过整整 30 秒。
+                    thread::sleep(Duration::from_millis(120));
+                }
+                continue;
             }
-            let mut remaining = SCAN_INTERVAL.saturating_sub(started.elapsed());
-            while !remaining.is_zero() && !state.shutdown.load(Ordering::Acquire) {
-                let step = remaining.min(Duration::from_millis(250));
-                thread::sleep(step);
-                remaining = remaining.saturating_sub(step);
-            }
+            // 网页外弹开启或自动剪藏关闭时，仅定期观察开关变化。
+            thread::sleep(Duration::from_millis(250));
         }
     }
     Ok(())
@@ -274,15 +280,30 @@ fn collect_tabs(
     walk_tabs(walker, &root, hwnd, window, found, &mut seen);
 }
 
-/// 供外弹模块复用同一套受测的标签枚举：返回从左到右的标签中心点。
-pub(crate) fn tab_points_for_popout(
+/// 供外弹和按标签页超时清理复用的 UIA 标签描述。
+#[derive(Clone, Debug)]
+pub(crate) struct BrowserTab {
+    pub(crate) runtime_id: Vec<i32>,
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+}
+
+/// 返回从左到右的标签 UIA 运行标识和中心点；运行标识在窗口存续期间用于跟踪同一标签页。
+pub(crate) fn browser_tabs_for_popout(
     automation: &IUIAutomation,
     walker: &IUIAutomationTreeWalker,
     hwnd: HWND,
-) -> Vec<(i32, i32)> {
+) -> Vec<BrowserTab> {
     let mut found = Vec::new();
     collect_tabs(walker, automation, hwnd, &mut found);
-    found.into_iter().map(|tab| (tab.x, tab.y)).collect()
+    found
+        .into_iter()
+        .map(|tab| BrowserTab {
+            runtime_id: tab.key.id,
+            x: tab.x,
+            y: tab.y,
+        })
+        .collect()
 }
 
 fn walk_tabs(

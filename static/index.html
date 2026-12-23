@@ -57,6 +57,13 @@
   button.secondary, a.secondary { background: transparent; color: var(--ink); border: 1px solid var(--line); }
   button:disabled { opacity: 0.6; cursor: progress; }
   .check { display: flex; gap: 8px; align-items: center; color: var(--muted); font-size: 14px; }
+  .hint { margin: 0 0 12px; color: var(--muted); font-size: 14px; }
+  .timeout-row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+  .time-field { display: flex; align-items: center; gap: 6px; margin: 0; color: var(--ink); font-size: 14px; white-space: nowrap; }
+  input[type="number"] { width: 4.4rem; height: 42px; border: 1px solid var(--line); border-radius: 10px; padding: 0 8px; font: inherit; background: #fff; color: var(--ink); }
+  .timeout-message { min-height: 1.5em; margin-top: 10px; color: var(--muted); font-size: 14px; }
+  .timeout-message.error { color: var(--danger); }
+  .timeout-message.ok { color: var(--accent); }
   .banner { margin-top: 12px; padding: 10px 12px; border-radius: 10px; background: #eef6f1; }
   .banner.error { background: #fdecea; color: var(--danger); }
   .steps { margin: 0; padding-left: 1.1rem; color: var(--muted); }
@@ -108,6 +115,17 @@
       <label class="check" style="margin-top: 12px"><input id="close-wechat-tab" type="checkbox"> 剪藏成功后关闭微信内置浏览器页面</label>
     </section>
   </div>
+  <section class="card" id="browser-housekeeping">
+    <h2>微信内置浏览器标签页清理</h2>
+    <p class="hint">每个内置浏览器标签页从首次发现起单独计时，超过时限只关闭这个标签页，不影响其他标签页。设为 0 时 0 分 0 秒即暂停自动关闭；网页外弹关闭时也会生效。</p>
+    <div class="timeout-row">
+      <label class="time-field" for="tab-timeout-hours">时 <input id="tab-timeout-hours" type="number" min="0" max="168" step="1" inputmode="numeric" aria-label="标签页超时小时数"></label>
+      <label class="time-field" for="tab-timeout-minutes">分 <input id="tab-timeout-minutes" type="number" min="0" max="59" step="1" inputmode="numeric" aria-label="标签页超时分钟数"></label>
+      <label class="time-field" for="tab-timeout-seconds">秒 <input id="tab-timeout-seconds" type="number" min="0" max="59" step="1" inputmode="numeric" aria-label="标签页超时秒数"></label>
+      <button id="save-tab-timeout" type="button">保存时限</button>
+    </div>
+    <div id="tab-timeout-message" class="timeout-message" role="status" aria-live="polite"></div>
+  </section>
   <section class="card" id="list-card">
     <div class="list-head">
       <h2>已保存</h2>
@@ -329,6 +347,42 @@ reclip.addEventListener("click", async () => {
 });
 
 const closeWechatTab = document.querySelector("#close-wechat-tab");
+const timeoutHours = document.querySelector("#tab-timeout-hours");
+const timeoutMinutes = document.querySelector("#tab-timeout-minutes");
+const timeoutSeconds = document.querySelector("#tab-timeout-seconds");
+const saveTabTimeout = document.querySelector("#save-tab-timeout");
+const tabTimeoutMessage = document.querySelector("#tab-timeout-message");
+const MAX_TAB_TIMEOUT_SECONDS = 7 * 24 * 60 * 60;
+
+function showTimeoutMessage(text, kind = "") {
+  tabTimeoutMessage.textContent = text;
+  tabTimeoutMessage.className = `timeout-message ${kind}`.trim();
+}
+
+function setTabTimeoutInputs(totalSeconds) {
+  const total = Math.min(MAX_TAB_TIMEOUT_SECONDS, Math.max(0, Math.floor(Number(totalSeconds) || 0)));
+  timeoutHours.value = String(Math.floor(total / 3600));
+  timeoutMinutes.value = String(Math.floor((total % 3600) / 60));
+  timeoutSeconds.value = String(total % 60);
+  return total;
+}
+
+function formatTabTimeout(totalSeconds) {
+  if (totalSeconds === 0) return "已暂停自动关闭";
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  return `${hours} 时 ${minutes} 分 ${seconds} 秒`;
+}
+
+function readTabTimeoutSeconds() {
+  const parts = [timeoutHours, timeoutMinutes, timeoutSeconds].map((input) => Number(input.value));
+  if (parts.some((value) => !Number.isInteger(value) || value < 0)) return null;
+  if (parts[1] > 59 || parts[2] > 59) return null;
+  const total = parts[0] * 3600 + parts[1] * 60 + parts[2];
+  if (total > MAX_TAB_TIMEOUT_SECONDS) return null;
+  return total;
+}
 
 async function loadSettings() {
   try {
@@ -336,8 +390,36 @@ async function loadSettings() {
     if (!response.ok) return;
     const data = await response.json();
     closeWechatTab.checked = Boolean(data.close_wechat_tab);
+    const total = setTabTimeoutInputs(data.tab_timeout_seconds ?? 1800);
+    showTimeoutMessage(`当前生效：${formatTabTimeout(total)}。`);
   } catch (error) {}
 }
+
+saveTabTimeout.addEventListener("click", async () => {
+  const totalSeconds = readTabTimeoutSeconds();
+  if (totalSeconds === null) {
+    showTimeoutMessage("请填写有效的时、分、秒（分和秒 0～59，总计不超过 168 小时）。", "error");
+    return;
+  }
+  saveTabTimeout.disabled = true;
+  showTimeoutMessage("正在保存…");
+  try {
+    const response = await fetch("/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tab_timeout_seconds: totalSeconds }),
+    });
+    if (!response.ok) throw new Error("save");
+    const data = await response.json();
+    const saved = setTabTimeoutInputs(data.tab_timeout_seconds);
+    const suffix = saved === 0 ? "" : "。超时的标签页会在下一次检查时自动关闭";
+    showTimeoutMessage(`已保存：${formatTabTimeout(saved)}${suffix}。`, "ok");
+  } catch (error) {
+    showTimeoutMessage("标签页超时设置没有保存，请稍后重试。", "error");
+  } finally {
+    saveTabTimeout.disabled = false;
+  }
+});
 
 closeWechatTab.addEventListener("change", async () => {
   const enabled = closeWechatTab.checked;

@@ -22,28 +22,28 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTreeWalker,
-    IUIAutomationValuePattern, IUIAutomationWindowPattern, UIA_ValuePatternId, UIA_WindowPatternId,
+    IUIAutomationValuePattern, UIA_ValuePatternId,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, SW_SHOWNORMAL as SW_SHOW};
 
 use crate::server::AppState;
 use crate::wechat_watch::{
-    copy_link_via_context_menu, current_class, current_name, post_mouse, tab_points_for_popout,
-    wechat_windows, MouseButton,
+    browser_tabs_for_popout, copy_link_via_context_menu, current_class, current_name, post_mouse,
+    wechat_windows, BrowserTab, MouseButton,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(600);
-const DEFAULT_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1000;
-const CLOSE_RETRY_MS: i64 = 30_000;
-const CLOSE_WARN_MS: i64 = 3_000;
+const STATE_VERSION: u32 = 3;
+const TAB_CLOSE_RETRY_MS: i64 = 2_000;
+const TAB_CLOSE_CONFIRM_MS: u64 = 1_200;
+const MAX_TAB_CLOSES_PER_TICK: usize = 8;
 
 #[derive(Clone, Debug)]
 struct PopoutConfig {
     switch_timeout: Duration,
     open_delay: Duration,
     short_link_wait_ms: i64,
-    max_age_ms: i64,
     allow_long_fallback: bool,
     poll_interval: Duration,
 }
@@ -54,7 +54,6 @@ impl Default for PopoutConfig {
             switch_timeout: Duration::from_millis(1500),
             open_delay: Duration::from_millis(1500),
             short_link_wait_ms: 20_000,
-            max_age_ms: DEFAULT_MAX_AGE_MS,
             allow_long_fallback: false,
             poll_interval: POLL_INTERVAL,
         }
@@ -67,11 +66,6 @@ impl PopoutConfig {
         if let Ok(value) = std::env::var("WXCLIP_POPOUT_WAIT_MS") {
             if let Ok(ms) = value.parse::<i64>() {
                 config.short_link_wait_ms = ms.clamp(2000, 120_000);
-            }
-        }
-        if let Ok(value) = std::env::var("WXCLIP_POPOUT_MAX_AGE_HOURS") {
-            if let Ok(hours) = value.parse::<f64>() {
-                config.max_age_ms = (hours.max(0.0) * 3_600_000.0) as i64;
             }
         }
         if std::env::var("WXCLIP_POPOUT_ALLOW_LONG_FALLBACK").as_deref() == Ok("1") {
@@ -121,25 +115,19 @@ struct WindowMemo {
     initialized: bool,
     tab_count: usize,
     active_key: String,
-    first_seen_ms: i64,
-    close_requested_ms: i64,
-    close_warned: bool,
     misses: u32,
     popped: HashSet<String>,
     pending: Option<Pending>,
 }
 
 impl WindowMemo {
-    fn new(pid: u32, hwnd: i64, tab_count: usize, active_key: String, now_ms: i64) -> Self {
+    fn new(pid: u32, hwnd: i64, tab_count: usize, active_key: String) -> Self {
         Self {
             pid,
             hwnd,
             initialized: false,
             tab_count,
             active_key,
-            first_seen_ms: now_ms,
-            close_requested_ms: 0,
-            close_warned: false,
             misses: 0,
             popped: HashSet::new(),
             pending: None,
@@ -155,6 +143,8 @@ struct StateFile {
     saved_at_ms: i64,
     #[serde(rename = "Windows")]
     windows: BTreeMap<String, WindowDto>,
+    #[serde(rename = "TabTimers", default)]
+    tab_timers: BTreeMap<String, TabTimerDto>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -163,10 +153,6 @@ struct WindowDto {
     pid: u32,
     #[serde(rename = "HwndValue")]
     hwnd_value: i64,
-    #[serde(rename = "FirstSeenMs")]
-    first_seen_ms: i64,
-    #[serde(rename = "CloseRequestedMs")]
-    close_requested_ms: i64,
     #[serde(rename = "Initialized")]
     initialized: bool,
     #[serde(rename = "TabCount")]
@@ -175,6 +161,74 @@ struct WindowDto {
     active_key: String,
     #[serde(rename = "Popped")]
     popped: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct TabTimerDto {
+    #[serde(rename = "FirstSeenMs")]
+    first_seen_ms: i64,
+}
+
+/// 运行时计时；只有首次发现时间写入状态文件，失败重试和消失计数不持久化。
+#[derive(Clone, Debug)]
+struct TabTimer {
+    first_seen_ms: i64,
+    misses: u32,
+    last_close_attempt_ms: i64,
+}
+
+fn tab_timer_key(pid: u32, hwnd_value: i64, runtime_id: &[i32]) -> String {
+    let ids: Vec<String> = runtime_id
+        .iter()
+        .map(|id| format!("{:08X}", *id as u32))
+        .collect();
+    format!("{pid}:{hwnd_value:X}:{}", ids.join("."))
+}
+
+fn timer_is_due(timer: &TabTimer, now_ms: i64, timeout_ms: i64) -> bool {
+    timeout_ms > 0
+        && now_ms.saturating_sub(timer.first_seen_ms) >= timeout_ms
+        && (timer.last_close_attempt_ms == 0
+            || now_ms.saturating_sub(timer.last_close_attempt_ms) >= TAB_CLOSE_RETRY_MS)
+}
+
+/// 合并一轮实际看到的标签页：新标签开始计时，连续三轮消失的标签丢弃计时。
+fn reconcile_tab_timers(
+    timers: &mut BTreeMap<String, TabTimer>,
+    visible: &HashSet<String>,
+    now_ms: i64,
+) -> bool {
+    let mut dirty = false;
+    for key in visible {
+        match timers.get_mut(key) {
+            Some(timer) => timer.misses = 0,
+            None => {
+                timers.insert(
+                    key.clone(),
+                    TabTimer {
+                        first_seen_ms: now_ms,
+                        misses: 0,
+                        last_close_attempt_ms: 0,
+                    },
+                );
+                dirty = true;
+            }
+        }
+    }
+    let mut remove = Vec::new();
+    for (key, timer) in timers.iter_mut() {
+        if !visible.contains(key) {
+            timer.misses = timer.misses.saturating_add(1);
+            if timer.misses >= 3 {
+                remove.push(key.clone());
+            }
+        }
+    }
+    for key in remove {
+        timers.remove(&key);
+        dirty = true;
+    }
+    dirty
 }
 
 fn now_ms() -> i64 {
@@ -737,7 +791,8 @@ fn take_snapshot(
     hwnd: HWND,
     timeout: Duration,
 ) -> Option<Snapshot> {
-    let points = tab_points_for_popout(automation, walker, hwnd);
+    let browser_tabs = browser_tabs_for_popout(automation, walker, hwnd);
+    let points: Vec<(i32, i32)> = browser_tabs.iter().map(|tab| (tab.x, tab.y)).collect();
     if points.is_empty() {
         return None;
     }
@@ -821,29 +876,6 @@ fn take_snapshot(
     })
 }
 
-fn close_window_via_uia(automation: &IUIAutomation, hwnd: HWND) -> bool {
-    let root = match unsafe { automation.ElementFromHandle(hwnd) } {
-        Ok(root) => root,
-        Err(err) => {
-            tracing::warn!("无法取得内置浏览器根元素：{err}");
-            return false;
-        }
-    };
-    let Ok(pattern) =
-        (unsafe { root.GetCurrentPatternAs::<IUIAutomationWindowPattern>(UIA_WindowPatternId) })
-    else {
-        tracing::warn!("窗口不支持 UI Automation WindowPattern，未发送关闭请求");
-        return false;
-    };
-    match unsafe { pattern.Close() } {
-        Ok(()) => true,
-        Err(err) => {
-            tracing::warn!("UI Automation WindowPattern.Close 失败：{err}");
-            false
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 struct QueueItem {
     url: String,
@@ -860,6 +892,7 @@ struct Unresolved {
 struct Engine {
     config: PopoutConfig,
     memos: HashMap<String, WindowMemo>,
+    tab_timers: BTreeMap<String, TabTimer>,
 }
 
 impl Engine {
@@ -867,6 +900,7 @@ impl Engine {
         Self {
             config,
             memos: HashMap::new(),
+            tab_timers: BTreeMap::new(),
         }
     }
 
@@ -886,11 +920,15 @@ impl Engine {
                 return;
             }
         };
-        if document.version != 2 {
-            tracing::warn!("外弹状态版本是 {}，不是 2，按空状态开始", document.version);
+        // Version 2 是旧版只有整窗外弹去重记录的文件；升级到 Version 3 时保留去重数据，
+        // 丢弃旧整窗 24 小时关闭字段，标签页计时从本轮开始。
+        if document.version != 2 && document.version != STATE_VERSION {
+            tracing::warn!(
+                "外弹状态版本是 {}，不能识别，按空状态开始",
+                document.version
+            );
             return;
         }
-        let now = now_ms();
         for (key, dto) in document.windows {
             if dto.hwnd_value <= 0 || dto.pid == 0 {
                 continue;
@@ -909,20 +947,29 @@ impl Engine {
                     initialized: dto.initialized,
                     tab_count: dto.tab_count,
                     active_key: dto.active_key,
-                    first_seen_ms: if dto.first_seen_ms > 0 {
-                        dto.first_seen_ms
-                    } else {
-                        now
-                    },
-                    close_requested_ms: dto.close_requested_ms.max(0),
-                    close_warned: false,
                     misses: 0,
                     popped,
                     pending: None,
                 },
             );
         }
-        tracing::info!("已从状态文件恢复 {} 个窗口记录", self.memos.len());
+        for (key, dto) in document.tab_timers {
+            if dto.first_seen_ms > 0 {
+                self.tab_timers.insert(
+                    key,
+                    TabTimer {
+                        first_seen_ms: dto.first_seen_ms,
+                        misses: 0,
+                        last_close_attempt_ms: 0,
+                    },
+                );
+            }
+        }
+        tracing::info!(
+            "已从状态文件恢复 {} 个窗口的外弹记录和 {} 个标签页计时",
+            self.memos.len(),
+            self.tab_timers.len()
+        );
     }
 
     fn save_state(&self, path: &Path) {
@@ -935,8 +982,6 @@ impl Engine {
                 WindowDto {
                     pid: memo.pid,
                     hwnd_value: memo.hwnd,
-                    first_seen_ms: memo.first_seen_ms,
-                    close_requested_ms: memo.close_requested_ms,
                     initialized: memo.initialized,
                     tab_count: memo.tab_count,
                     active_key: memo.active_key.clone(),
@@ -944,10 +989,23 @@ impl Engine {
                 },
             );
         }
+        let tab_timers: BTreeMap<String, TabTimerDto> = self
+            .tab_timers
+            .iter()
+            .map(|(key, timer)| {
+                (
+                    key.clone(),
+                    TabTimerDto {
+                        first_seen_ms: timer.first_seen_ms,
+                    },
+                )
+            })
+            .collect();
         let document = StateFile {
-            version: 2,
+            version: STATE_VERSION,
             saved_at_ms: now_ms(),
             windows,
+            tab_timers,
         };
         let json = match serde_json::to_string_pretty(&document) {
             Ok(json) => json,
@@ -976,16 +1034,118 @@ impl Engine {
         }
     }
 
+    /// 更新每标签计时，并按本轮 UIA 的标签列表逐个关闭超时项。
+    /// 返回是否有需要写入状态文件的变更。
+    fn process_tab_timers(
+        &mut self,
+        automation: &IUIAutomation,
+        walker: &IUIAutomationTreeWalker,
+        timeout_seconds: u64,
+    ) -> bool {
+        if timeout_seconds == 0 {
+            return false;
+        }
+        let now = now_ms();
+        let timeout_ms = i64::try_from(timeout_seconds.saturating_mul(1000)).unwrap_or(i64::MAX);
+        let mut visible = HashSet::new();
+        let mut observed: Vec<(HWND, u32, i64, Vec<BrowserTab>)> = Vec::new();
+        for hwnd in wechat_windows() {
+            let mut pid = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            }
+            if pid == 0 {
+                continue;
+            }
+            let tabs = browser_tabs_for_popout(automation, walker, hwnd);
+            if tabs.is_empty() {
+                continue;
+            }
+            let hwnd_value = hwnd.0 as isize as i64;
+            for tab in &tabs {
+                visible.insert(tab_timer_key(pid, hwnd_value, &tab.runtime_id));
+            }
+            observed.push((hwnd, pid, hwnd_value, tabs));
+        }
+        let mut dirty = reconcile_tab_timers(&mut self.tab_timers, &visible, now);
+        let mut closed_count = 0usize;
+
+        'windows: for (hwnd, pid, hwnd_value, mut tabs) in observed {
+            loop {
+                if closed_count >= MAX_TAB_CLOSES_PER_TICK {
+                    break 'windows;
+                }
+                let Some((key, x, y)) = tabs.iter().find_map(|tab| {
+                    let key = tab_timer_key(pid, hwnd_value, &tab.runtime_id);
+                    self.tab_timers
+                        .get(&key)
+                        .filter(|timer| timer_is_due(timer, now, timeout_ms))
+                        .map(|_| (key, tab.x, tab.y))
+                }) else {
+                    break;
+                };
+                post_mouse(hwnd, x, y, MouseButton::Middle);
+                if let Some(timer) = self.tab_timers.get_mut(&key) {
+                    timer.last_close_attempt_ms = now;
+                }
+                let deadline = Instant::now() + Duration::from_millis(TAB_CLOSE_CONFIRM_MS);
+                let mut gone = false;
+                loop {
+                    thread::sleep(Duration::from_millis(120));
+                    tabs = browser_tabs_for_popout(automation, walker, hwnd);
+                    if !tabs
+                        .iter()
+                        .any(|tab| tab_timer_key(pid, hwnd_value, &tab.runtime_id) == key)
+                    {
+                        gone = true;
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                }
+                if gone {
+                    self.tab_timers.remove(&key);
+                    dirty = true;
+                    closed_count += 1;
+                    tracing::info!(
+                        "标签页首次发现至今已超过 {} 秒，已通过中键关闭该标签页（窗口 0x{hwnd_value:X}）",
+                        timeout_seconds
+                    );
+                    if tabs.is_empty() {
+                        break;
+                    }
+                } else {
+                    tracing::warn!(
+                        "标签页已超过 {} 秒，但中键关闭尚未生效；{:.1} 秒后重试",
+                        timeout_seconds,
+                        TAB_CLOSE_RETRY_MS as f64 / 1000.0
+                    );
+                    break;
+                }
+            }
+        }
+        dirty
+    }
+
     fn tick(
         &mut self,
         state: &Arc<AppState>,
         automation: &IUIAutomation,
         walker: &IUIAutomationTreeWalker,
     ) {
+        let timeout_seconds = state.tab_timeout_seconds.load(Ordering::Relaxed);
+        let mut dirty = self.process_tab_timers(automation, walker, timeout_seconds);
+        // 标签页超时清理独立于网页外弹；外弹关闭时仍按设置关闭超时标签。
+        if !state.popout_enabled.load(Ordering::Relaxed) {
+            if dirty {
+                self.save_state(&state.popout_state_path);
+            }
+            return;
+        }
         let now = now_ms();
         let handles = wechat_windows();
         let mut alive = HashSet::new();
-        let mut dirty = false;
         let cfg = self.config.clone();
 
         for hwnd in handles {
@@ -1003,7 +1163,7 @@ impl Engine {
             if let Some(existing) = self.memos.get_mut(&key) {
                 existing.misses = 0;
             }
-            let points = tab_points_for_popout(automation, walker, hwnd);
+            let points = browser_tabs_for_popout(automation, walker, hwnd);
             if points.is_empty() {
                 continue;
             }
@@ -1014,41 +1174,12 @@ impl Engine {
             if !self.memos.contains_key(&key) {
                 self.memos.insert(
                     key.clone(),
-                    WindowMemo::new(pid, hwnd_value, points.len(), active_key.clone(), now),
+                    WindowMemo::new(pid, hwnd_value, points.len(), active_key.clone()),
                 );
                 dirty = true;
             }
             let memo = self.memos.get_mut(&key).expect("memo was just inserted");
             memo.misses = 0;
-
-            // 存在满 MaxAgeHours 小时后，经 WindowPattern.Close 请求关闭整个内置浏览器窗口。
-            let close_due =
-                cfg.max_age_ms > 0 && now.saturating_sub(memo.first_seen_ms) >= cfg.max_age_ms;
-            if close_due {
-                if memo.close_requested_ms == 0
-                    || now.saturating_sub(memo.close_requested_ms) >= CLOSE_RETRY_MS
-                {
-                    memo.close_requested_ms = now;
-                    memo.close_warned = false;
-                    dirty = true;
-                    let asked = close_window_via_uia(automation, hwnd);
-                    if asked {
-                        tracing::info!(
-                            "窗口 0x{hwnd_value:X} 已达存在时长上限，已通过 WindowPattern.Close 请求关闭"
-                        );
-                    } else {
-                        tracing::warn!("窗口 0x{hwnd_value:X} 的关闭请求未能发出；稍后重试");
-                    }
-                } else if !memo.close_warned
-                    && now.saturating_sub(memo.close_requested_ms) >= CLOSE_WARN_MS
-                {
-                    tracing::warn!(
-                        "窗口 0x{hwnd_value:X} 的关闭请求尚未生效，将每 30 秒重试（可能在等待页面确认）"
-                    );
-                    memo.close_warned = true;
-                }
-                continue;
-            }
 
             let tab_count = points.len();
             let pending_matches = memo.pending.as_ref().is_some_and(|pending| {
@@ -1358,9 +1489,16 @@ fn worker(state: Arc<AppState>) {
             }
         };
         if let Some((automation, walker)) = pair {
-            tracing::info!("网页外弹监听已启动（轮询 {} ms）", poll.as_millis());
+            tracing::info!(
+                "微信内置浏览器监听已启动（轮询 {} ms，标签页超时 {} 秒，0 表示关闭）",
+                poll.as_millis(),
+                state.tab_timeout_seconds.load(Ordering::Relaxed)
+            );
             while !state.shutdown.load(Ordering::Acquire) {
-                if state.popout_enabled.load(Ordering::Acquire)
+                // 标签页超时清理不依赖“网页外弹”开关；外弹关闭时仍会运行。
+                let popout_enabled = state.popout_enabled.load(Ordering::Relaxed);
+                let timer_enabled = state.tab_timeout_seconds.load(Ordering::Relaxed) > 0;
+                if (popout_enabled || timer_enabled)
                     && state
                         .ui_busy
                         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -1504,15 +1642,23 @@ mod tests {
     }
 
     #[test]
-    fn state_is_version_2_and_round_trips_popped_urls() {
+    fn state_version_3_round_trips_popped_urls_and_per_tab_timers() {
         let mut engine = Engine::new(PopoutConfig::default());
-        let mut memo = WindowMemo::new(42, 0x1234, 3, "https://example.com/".into(), 1700000000000);
+        let mut memo = WindowMemo::new(42, 0x1234, 3, "https://example.com/".into());
         memo.initialized = true;
         memo.popped.insert("https://mp.weixin.qq.com/s/AbC".into());
         memo.popped
             .insert("https://mp.weixin.qq.com/s?__biz=a&mid=1&idx=1&sn=b".into());
-        memo.close_requested_ms = 1700000001000;
         engine.memos.insert("42:1234".into(), memo);
+        let timer_key = tab_timer_key(42, 0x1234, &[42, 7, -1]);
+        engine.tab_timers.insert(
+            timer_key.clone(),
+            TabTimer {
+                first_seen_ms: 1700000000000,
+                misses: 2,
+                last_close_attempt_ms: 1700000001000,
+            },
+        );
         let dir =
             std::env::temp_dir().join(format!("wx-clipper-popout-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1521,23 +1667,118 @@ mod tests {
         engine.save_state(&path);
         let raw: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(raw["Version"], 2);
+        assert_eq!(raw["Version"], 3);
         assert_eq!(raw["Windows"]["42:1234"]["HwndValue"], 0x1234);
         assert_eq!(raw["Windows"]["42:1234"]["TabCount"], 3);
         assert_eq!(
             raw["Windows"]["42:1234"]["Popped"][0],
             "https://mp.weixin.qq.com/s/AbC"
         );
+        assert_eq!(
+            raw["TabTimers"][&timer_key]["FirstSeenMs"],
+            1700000000000_i64
+        );
+        // 不再持久化或使用整窗关闭计时。
+        assert!(raw["Windows"]["42:1234"].get("CloseRequestedMs").is_none());
         assert!(raw.get("Pending").is_none());
-        let loaded = Engine::new(PopoutConfig::default());
-        let mut loaded = loaded;
+        let mut loaded = Engine::new(PopoutConfig::default());
         loaded.load_state(&path);
         let restored = loaded.memos.get("42:1234").unwrap();
         assert!(restored.initialized);
-        assert_eq!(restored.first_seen_ms, 1700000000000);
         assert_eq!(restored.popped.len(), 2);
         assert!(restored.pending.is_none());
+        let timer = loaded.tab_timers.get(&timer_key).unwrap();
+        assert_eq!(timer.first_seen_ms, 1700000000000);
+        assert_eq!(timer.misses, 0);
+        assert_eq!(timer.last_close_attempt_ms, 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn version_2_state_is_migrated_and_its_whole_window_deadline_is_ignored() {
+        let dir = std::env::temp_dir().join(format!(
+            "wx-clipper-popout-v2-migration-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        std::fs::write(
+            &path,
+            r#"{"Version":2,"SavedAtMs":1700000000000,"Windows":{"42:1234":{"Pid":42,"HwndValue":4660,"FirstSeenMs":1,"CloseRequestedMs":0,"Initialized":true,"TabCount":1,"ActiveKey":"https://example.com/","Popped":["https://example.com/"]}}}"#,
+        )
+        .unwrap();
+        let mut loaded = Engine::new(PopoutConfig::default());
+        loaded.load_state(&path);
+        let restored = loaded.memos.get("42:1234").unwrap();
+        assert!(restored.initialized);
+        assert_eq!(restored.popped.len(), 1);
+        assert!(loaded.tab_timers.is_empty());
+        loaded.save_state(&path);
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw["Version"], 3);
+        assert_eq!(raw["TabTimers"], serde_json::json!({}));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_tab_timers_start_individually_and_survive_short_misses() {
+        let mut timers = BTreeMap::new();
+        let first: HashSet<String> = ["tab-a", "tab-b"].into_iter().map(String::from).collect();
+        assert!(reconcile_tab_timers(&mut timers, &first, 1_000_000));
+        assert_eq!(timers["tab-a"].first_seen_ms, 1_000_000);
+        assert_eq!(timers["tab-b"].first_seen_ms, 1_000_000);
+        // 新出现第三个标签只给第三个起表，旧标签的首次发现时间不变。
+        let second: HashSet<String> = ["tab-a", "tab-b", "tab-c"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(reconcile_tab_timers(
+            &mut timers,
+            &second,
+            1_000_000 + 15_000
+        ));
+        assert_eq!(timers["tab-a"].first_seen_ms, 1_000_000);
+        assert_eq!(timers["tab-c"].first_seen_ms, 1_015_000);
+        assert!(!reconcile_tab_timers(&mut timers, &first, 1_020_000));
+        assert_eq!(timers["tab-c"].misses, 1);
+        assert!(!reconcile_tab_timers(&mut timers, &first, 1_020_600));
+        assert_eq!(timers["tab-c"].misses, 2);
+        assert!(reconcile_tab_timers(&mut timers, &first, 1_021_200));
+        assert!(!timers.contains_key("tab-c"));
+        assert_eq!(timers["tab-a"].first_seen_ms, 1_000_000);
+    }
+
+    #[test]
+    fn per_tab_deadlines_are_independent_and_retry_after_a_failed_close() {
+        let mut timers: BTreeMap<String, TabTimer> = BTreeMap::new();
+        let now = 2_000_000i64;
+        let minutes_30 = 30 * 60 * 1000;
+        timers.insert(
+            "old".into(),
+            TabTimer {
+                first_seen_ms: now - minutes_30,
+                misses: 0,
+                last_close_attempt_ms: 0,
+            },
+        );
+        timers.insert(
+            "fresh".into(),
+            TabTimer {
+                first_seen_ms: now - minutes_30 + 1,
+                misses: 0,
+                last_close_attempt_ms: 0,
+            },
+        );
+        assert!(timer_is_due(&timers["old"], now, minutes_30));
+        assert!(!timer_is_due(&timers["fresh"], now, minutes_30));
+        timers.get_mut("old").unwrap().last_close_attempt_ms = now;
+        assert!(!timer_is_due(&timers["old"], now + 600, minutes_30));
+        assert!(!timer_is_due(&timers["old"], now + 1_999, minutes_30));
+        assert!(timer_is_due(&timers["old"], now + 2_000, minutes_30));
+        // 0 表示暂停计时清理，即使标签早已超过以前的时限。
+        assert!(!timer_is_due(&timers["old"], now + 999_999, 0));
     }
 
     #[test]

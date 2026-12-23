@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use axum::extract::{DefaultBodyLimit, State};
@@ -17,6 +17,15 @@ use crate::fetch::build_client;
 use crate::pipeline::{self, display_path, preview_url, ClipOutput};
 use crate::store::{self, ClipRecord};
 
+/// 网页后台可填写的标签页超时默认值（30 分钟），旧 settings.json 没有该字段时使用。
+pub const DEFAULT_TAB_TIMEOUT_SECONDS: u64 = 30 * 60;
+/// 网页后台允许的最大时限（7 天）；设为 0 表示不自动关闭。
+pub const MAX_TAB_TIMEOUT_SECONDS: u64 = 7 * 24 * 60 * 60;
+
+fn tab_timeout_default() -> u64 {
+    DEFAULT_TAB_TIMEOUT_SECONDS
+}
+
 pub struct AppState {
     pub output: PathBuf,
     pub origin: String,
@@ -26,6 +35,8 @@ pub struct AppState {
     pub close_wechat_tab: AtomicBool,
     pub auto_clip_enabled: AtomicBool,
     pub popout_enabled: AtomicBool,
+    /// 每个微信内置浏览器标签页从首次发现起保留的秒数；0 表示关闭超时清理。
+    pub tab_timeout_seconds: AtomicU64,
     /// 同一时间只允许一个微信 UI 自动化线程操作标签/剪贴板。
     pub ui_busy: AtomicBool,
     /// 托盘退出时通知后台线程收尾。
@@ -45,6 +56,8 @@ pub(crate) struct SettingsData {
     auto_clip_enabled: bool,
     #[serde(default)]
     popout_enabled: bool,
+    #[serde(default = "tab_timeout_default")]
+    pub(crate) tab_timeout_seconds: u64,
 }
 
 impl Default for SettingsData {
@@ -53,6 +66,7 @@ impl Default for SettingsData {
             close_wechat_tab: false,
             auto_clip_enabled: true,
             popout_enabled: false,
+            tab_timeout_seconds: DEFAULT_TAB_TIMEOUT_SECONDS,
         }
     }
 }
@@ -63,6 +77,7 @@ impl AppState {
             close_wechat_tab: self.close_wechat_tab.load(Ordering::Relaxed),
             auto_clip_enabled: self.auto_clip_enabled.load(Ordering::Relaxed),
             popout_enabled: self.popout_enabled.load(Ordering::Relaxed),
+            tab_timeout_seconds: self.tab_timeout_seconds.load(Ordering::Relaxed),
         }
     }
 
@@ -85,6 +100,7 @@ struct SettingsPatch {
     close_wechat_tab: Option<bool>,
     auto_clip_enabled: Option<bool>,
     popout_enabled: Option<bool>,
+    tab_timeout_seconds: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -153,6 +169,7 @@ pub fn prepare_state(
         close_wechat_tab: AtomicBool::new(settings.close_wechat_tab),
         auto_clip_enabled: AtomicBool::new(settings.auto_clip_enabled),
         popout_enabled: AtomicBool::new(settings.popout_enabled),
+        tab_timeout_seconds: AtomicU64::new(settings.tab_timeout_seconds),
         output: output.to_path_buf(),
         origin,
         addr: addr.to_string(),
@@ -267,11 +284,23 @@ async fn set_settings(
     State(state): State<Arc<AppState>>,
     Json(patch): Json<SettingsPatch>,
 ) -> Response {
+    if let Some(seconds) = patch.tab_timeout_seconds {
+        if seconds > MAX_TAB_TIMEOUT_SECONDS {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("标签页超时不能超过 {} 秒", MAX_TAB_TIMEOUT_SECONDS),
+            )
+                .into_response();
+        }
+    }
     let current = state.settings_data();
     let next = SettingsData {
         close_wechat_tab: patch.close_wechat_tab.unwrap_or(current.close_wechat_tab),
         auto_clip_enabled: patch.auto_clip_enabled.unwrap_or(current.auto_clip_enabled),
         popout_enabled: patch.popout_enabled.unwrap_or(current.popout_enabled),
+        tab_timeout_seconds: patch
+            .tab_timeout_seconds
+            .unwrap_or(current.tab_timeout_seconds),
     };
     if let Err(err) = write_settings(&state.output, &next) {
         return (StatusCode::INTERNAL_SERVER_ERROR, err).into_response();
@@ -285,6 +314,9 @@ async fn set_settings(
     state
         .popout_enabled
         .store(next.popout_enabled, Ordering::Relaxed);
+    state
+        .tab_timeout_seconds
+        .store(next.tab_timeout_seconds, Ordering::Relaxed);
     #[cfg(windows)]
     crate::tray::notify_changed();
     Json(next).into_response()
@@ -385,7 +417,7 @@ impl ClipListItem {
 
 #[cfg(test)]
 mod tests {
-    use super::close_wechat_tab_from_json;
+    use super::{close_wechat_tab_from_json, SettingsData, DEFAULT_TAB_TIMEOUT_SECONDS};
 
     #[test]
     fn missing_settings_keep_wechat_tab_open() {
@@ -398,5 +430,28 @@ mod tests {
     fn settings_remember_closing_the_wechat_tab() {
         assert!(close_wechat_tab_from_json(r#"{"close_wechat_tab":true}"#));
         assert!(!close_wechat_tab_from_json(r#"{"close_wechat_tab":false}"#));
+    }
+
+    #[test]
+    fn old_settings_get_a_30_minute_per_tab_default() {
+        assert_eq!(DEFAULT_TAB_TIMEOUT_SECONDS, 1_800);
+        let empty: SettingsData = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty.tab_timeout_seconds, 1_800);
+        let old: SettingsData = serde_json::from_str(r#"{"close_wechat_tab":true}"#).unwrap();
+        assert!(old.close_wechat_tab);
+        assert_eq!(old.tab_timeout_seconds, 1_800);
+        assert!(old.auto_clip_enabled);
+        assert!(!old.popout_enabled);
+    }
+
+    #[test]
+    fn tab_timeout_setting_round_trips_seconds() {
+        let parsed: SettingsData = serde_json::from_str(r#"{"tab_timeout_seconds":5405}"#).unwrap();
+        assert_eq!(parsed.tab_timeout_seconds, 5_405);
+        assert!(parsed.auto_clip_enabled);
+        let encoded = serde_json::to_string(&parsed).unwrap();
+        assert!(encoded.contains(r#""tab_timeout_seconds":5405"#));
+        let zero: SettingsData = serde_json::from_str(r#"{"tab_timeout_seconds":0}"#).unwrap();
+        assert_eq!(zero.tab_timeout_seconds, 0);
     }
 }
